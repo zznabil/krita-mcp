@@ -28,9 +28,13 @@ def call(name):
 
 def restart_krita():
     try:
-        open_documents = call("status")["open_document_count"]
+        # The tests leave scratch drawings behind; only other ones matter.
+        open_documents = [
+            d for d in call("status")["documents"]
+            if d["file_name"] or not d["name"].startswith("mcp vector test")
+        ]
     except mcp_server.BridgeError:
-        open_documents = 0  # Krita is not running
+        open_documents = []  # Krita is not running
     if open_documents:
         sys.exit("Krita has open documents. Save and close them first.")
     if os.name == "nt":
