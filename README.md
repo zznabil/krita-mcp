@@ -102,7 +102,7 @@ python mcp_server.py --selftest
 ```
 
 ```
-health: Krita 5.3.5, plugin 1.1.0, 36 operations
+health: Krita 5.3.5, plugin 1.1.1, 36 operations
   [ok] krita_instance         5.3.3
   [ok] create_document        64x48
   [ok] pixel_channel_order    read back r=255 g=0 b=0 on a little-endian host
@@ -222,6 +222,17 @@ Limits:
   add it again.
 - `render` from the command line needs Krita either closed or open with the
   bridge enabled.
+
+### Replacing files
+
+The server tells agents this rule:
+
+- Set `overwrite: true` only for files made in this task, or when the user asked.
+- Otherwise ask the user first.
+- `save_document` without a path overwrites the opened file. Save to a new path
+  unless the user asked to update the original.
+
+The tool enforces the flag. It cannot enforce the question.
 
 ## How it works
 

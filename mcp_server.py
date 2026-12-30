@@ -25,7 +25,7 @@ import time
 import svgprep
 
 SERVER_NAME = "krita"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.1.1"
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 PREFERRED_PROTOCOL = "2025-06-18"
@@ -602,7 +602,9 @@ TOOLS = [
          {"document": DOCUMENT_PROP,
           "path": {"type": "string"},
           "overwrite": {"type": "boolean", "default": False,
-                        "description": "Replace another existing file."}}),
+                        "description": "Replace another existing file. Ask "
+                                       "the user first unless you made it or "
+                                       "they asked."}}),
 
     tool("export_document",
          "Export a flattened copy to any format Krita can write (.png, .jpg, "
@@ -610,7 +612,9 @@ TOOLS = [
          {"document": DOCUMENT_PROP,
           "path": {"type": "string", "description": "Absolute output path."},
           "overwrite": {"type": "boolean", "default": False,
-                        "description": "Replace an existing file."},
+                        "description": "Replace an existing file. Ask the "
+                                       "user first unless you made it or they "
+                                       "asked."},
           "options": {"type": "object",
                       "description": "Exporter settings, e.g. {\"quality\": 90}."}},
          required=["path"]),
@@ -779,7 +783,10 @@ TOOLS = [
                       "items": {"type": "string"},
                       "description": "Absolute output paths, e.g. a .png and "
                                      "a .kra."},
-          "overwrite": {"type": "boolean", "default": False}},
+          "overwrite": {"type": "boolean", "default": False,
+                        "description": "Replace existing outputs. Ask the "
+                                       "user first unless you made them or "
+                                       "they asked."}},
          required=["input", "outputs"], local=_render),
 
     tool("start_krita",
@@ -1166,7 +1173,11 @@ class Server:
                 "diagrams and labels use vector layers: `add_svg`, "
                 "`list_shapes`, `edit_text`, `remove_shapes`. To only convert "
                 "an SVG or .kra file, call `render`. Use `draw` for pixels. "
-                "Check your work with `get_image`."
+                "Check your work with `get_image`. Replacing files: set "
+                "overwrite=true only for files you made in this task or when "
+                "the user asked; otherwise ask first. Keep the user's original: "
+                "`save_document` without a path overwrites the opened file, so "
+                "save to a new path unless they asked you to update it."
             ),
         }
 
