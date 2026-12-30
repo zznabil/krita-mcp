@@ -21,7 +21,7 @@ import zipfile
 
 import test_mcp
 from test_mcp import Client, _text_of, check, section
-from test_art import _find, pixel, run
+from test_art import _find, run
 
 OPENED = []
 
@@ -346,7 +346,7 @@ def svg(client, tmp):
 
 
 def guides(client, tmp):
-    section("set_guides / check_contrast")
+    section("set_guides")
     doc = "publish-test-guides"
     new_doc(client, doc, 1000, 600, dpi=300)
     got, _ = client.ok("set_guides", {"document": doc, "columns": 3,
@@ -376,19 +376,6 @@ def guides(client, tmp):
                          ({"columns": 0}, "columns"), ({"margin": 400}, "margin"),
                          ({"columns": 100, "gutter": 50}, "do not fit")):
         refused(client, "set_guides", dict({"document": doc}, **args), needle)
-    got, _ = client.ok("check_contrast", {"foreground": "#000000",
-                                          "background": "#ffffff"})
-    check("black on white is 21:1", got["ratio"] == 21
-          and got["normal_text"]["AAA"], got)
-    got, _ = client.ok("check_contrast", {"foreground": "#777777",
-                                          "background": "#ffffff"})
-    check("#777 fails AA normal, passes large", got["ratio"] == 4.47
-          and not got["normal_text"]["AA"] and got["large_text"]["AA"], got)
-    got, _ = client.ok("check_contrast", {"foreground": [0, 0, 0, 0],
-                                          "background": "#336699"})
-    check("transparent text is 1:1", got["ratio"] == 1, got)
-    refused(client, "check_contrast", {"foreground": "nope", "background": "#fff"},
-            "nope")
 
 
 def main():

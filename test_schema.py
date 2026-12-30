@@ -572,7 +572,7 @@ class GroupedToolTest(unittest.TestCase):
 
     def test_every_action_is_in_exactly_one_tool(self):
         listed = [a for _, actions in toolset.GROUPS.values() for a in actions]
-        listed.append(toolset.SOLO)
+        listed.extend(toolset.SOLO)
         self.assertEqual(sorted(listed), sorted(mcp_server.TOOLS_BY_NAME))
         self.assertLess(len(mcp_server.public_tools()), 20)
 
@@ -597,10 +597,10 @@ class GroupedToolTest(unittest.TestCase):
         self.bridge.assert_called_once_with("run_python", {"code": "result = 1"})
 
     def test_mistakes_say_where_to_go(self):
-        self.refused("add_table", {}, "unknown_tool", "'chart'")
+        self.refused("add_text", {}, "unknown_tool", "'vector'")
         self.refused("nope", {}, "unknown_tool", "select_transform")
-        self.refused("layer", {"action": "add_table"}, "invalid_arguments",
-                     "'chart'")
+        self.refused("layer", {"action": "add_text"}, "invalid_arguments",
+                     "'vector'")
         self.refused("layer", {}, "invalid_arguments", "create_layer")
         self.refused("layer", {"action": "create_layer", "args": "[1]"},
                      "invalid_arguments", "object")
@@ -614,9 +614,9 @@ class GroupedToolTest(unittest.TestCase):
         self.assertIn('"required":["layer"]', caught.exception.detail)
 
     def test_help_gives_the_full_schema_without_calling_krita(self):
-        text = mcp_server.call_tool("chart", {
-            "action": "help", "args": {"action": "add_qr_code"}})[0]["text"]
-        self.assertIn('"error_correction"', text)
+        text = mcp_server.call_tool("vector", {
+            "action": "help", "args": {"action": "add_text"}})[0]["text"]
+        self.assertIn('"line_height"', text)
         self.bridge.assert_not_called()
 
 

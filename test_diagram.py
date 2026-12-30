@@ -1,4 +1,5 @@
-"""Live tests for the diagram tools. Needs Krita running with the plugin."""
+"""Live tests for shape edits, checkpoints, frames and dialogs. Needs Krita
+running with the plugin."""
 
 import atexit
 import json
@@ -43,11 +44,6 @@ def pixel(x, y):
     return call("run_python", code=code)["result"]  # BGRA
 
 
-def problems(kind):
-    found = call("layout_check", document=DOC)["problems"]
-    return [p for p in found if p["problem"] == kind]
-
-
 def refused(tool_name, **args):
     try:
         m.call_tool(*public(tool_name, args))
@@ -73,105 +69,64 @@ atexit.register(clean_up)
 DOC = "diag-test"
 call("create_document", width=800, height=600, name=DOC, resolution_dpi=96)
 
-# icons and labels
-names = call("list_icons")["icons"]
-check(
-    "built-in icons listed",
-    {"router", "switch", "server", "firewall", "cloud", "pc"} <= set(names),
-    names,
-)
+# move, scale, align
 call(
-    "place_icon",
+    "add_svg",
     document=DOC,
     layer="net",
-    icon="router",
-    x=50,
-    y=100,
-    width=100,
-    label="R1",
-    name="r1",
+    svg=(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="800pt" height="600pt" '
+        'viewBox="0 0 800 600"><rect id="r1" x="50" y="100" width="100" height="100" '
+        'fill="#ff0000"/><rect id="sw1" x="500" y="350" width="100" height="60" '
+        'fill="#ff0000"/></svg>'
+    ),
 )
-call(
-    "place_icon",
-    document=DOC,
-    layer="net",
-    icon="switch",
-    x=500,
-    y=350,
-    width=100,
-    name="sw1",
-)
-now = shapes()
-box = now["r1"]["bounds"]
-check(
-    "icon placed at x,y with width",
-    abs(box["x"] - 53) < 2 and abs(box["y"] - 103) < 2 and abs(box["width"] - 94) < 2,
-    box,
-)
-check(
-    "label added under icon",
-    now["r1-label"]["text"] == "R1" and now["r1-label"]["bounds"]["y"] > 190,
-    now,
-)
-check("icon is painted", pixel(75, 125) == "9f6f1fff", pixel(75, 125))
-
-# connectors
-name = call(
-    "connect_shapes",
-    document=DOC,
-    layer="net",
-    **{"from": "r1", "to": "sw1"},
-    stroke="#ff0000",
-    stroke_width=4,
-)["connector"]
-before = shapes()[name]["bounds"]
-check(
-    "connector spans the two icons",
-    before["x"] <= 152 and before["x"] + before["width"] >= 496,
-    before,
-)
-
-# move: connector and label follow
-moved = call(
-    "transform_shapes", document=DOC, layer="net", shapes=["sw1"], x=500, y=100
-)
-now = shapes()
+start = shapes()["r1"]["bounds"]
+call("transform_shapes", document=DOC, layer="net", shapes=["r1"], x=50, y=300)
+moved = shapes()["r1"]["bounds"]
 check(
     "shape moved to x,y",
-    abs(now["sw1"]["bounds"]["x"] - 500) < 2
-    and abs(now["sw1"]["bounds"]["y"] - 100) < 2,
-    now["sw1"],
+    abs(moved["x"] - 50) < 2 and abs(moved["y"] - 300) < 2,
+    moved,
 )
-check(
-    "connector rerouted after move",
-    moved["connectors_updated"] == [name] and now[name]["bounds"]["height"] < 80,
-    (moved["connectors_updated"], now[name]["bounds"]),
-)
-row = now["r1"]["bounds"]
-middle = int(row["y"] + row["height"] / 2)
-check(
-    "connector drawn in new place",
-    pixel(320, middle).endswith("0000ffff") or pixel(320, middle) == "0000ffff",
-    (middle, pixel(320, middle)),
-)
-
-call("transform_shapes", document=DOC, layer="net", shapes=["r1"], dy=200)
-now = shapes()
-check(
-    "label travels with icon",
-    abs(
-        now["r1-label"]["bounds"]["y"]
-        - (now["r1"]["bounds"]["y"] + now["r1"]["bounds"]["height"])
-    )
-    < 30,
-    (now["r1"], now["r1-label"]),
-)
-
 call("transform_shapes", document=DOC, layer="net", shapes=["r1"], scale=0.5)
 check(
     "scale halves the shape",
-    abs(shapes()["r1"]["bounds"]["width"] - 50) < 4,
+    abs(shapes()["r1"]["bounds"]["width"] - start["width"] / 2) < 2,
     shapes()["r1"],
+)
+call("align_shapes", document=DOC, layer="net", shapes=["r1", "sw1"], align="top")
+now = shapes()
+check(
+    "align top levels the shapes",
+    abs(now["r1"]["bounds"]["y"] - now["sw1"]["bounds"]["y"]) < 1,
+    now,
+)
+got = call(
+    "align_shapes",
+    document=DOC,
+    layer="net",
+    shapes=["r1", "sw1"],
+    distribute="horizontal",
+    gap=20,
+)
+now = shapes()
+check(
+    "distribute with a gap stacks from the first",
+    got["gap"] == 20
+    and abs(
+        now["sw1"]["bounds"]["x"]
+        - now["r1"]["bounds"]["x"]
+        - now["r1"]["bounds"]["width"]
+        - 20
+    )
+    < 1,
+    now,
+)
+check(
+    "conflicting align and distribute refused",
+    refused("align_shapes", document=DOC, layer="net", shapes=["r1", "sw1"],
+            align="left", distribute="horizontal"),
 )
 
 # restyle
@@ -202,37 +157,6 @@ check(
     abs(big["height"] - small["height"] * 2) < 3 and abs(big["x"] - small["x"]) < 3,
     (small, big),
 )
-call("style_shapes", document=DOC, layer="net", shapes=[name], stroke="#00ff00")
-check(
-    "connector restyled and still tracked",
-    pixel(
-        320, int(shapes()[name]["bounds"]["y"] + shapes()[name]["bounds"]["height"] / 2)
-    )
-    is not None
-    and call("update_connectors", document=DOC, layer="net")["updated"] == [name],
-)
-
-# layout check
-check("clean layout has no text clash", not problems("text_overlaps_text"))
-call(
-    "add_svg",
-    document=DOC,
-    layer="net",
-    svg=(
-        '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">'
-        '<text id="t2" x="110" y="80" font-size="30">Clash</text>'
-        '<text id="t3" x="560" y="560" font-size="30">struck</text>'
-        '<line id="ln" x1="540" y1="550" x2="700" y2="550" stroke="#000" stroke-width="2"/>'
-        '<rect id="out" x="780" y="20" width="60" height="30" fill="#888"/></svg>'
-    ),
-)
-check("finds overlapping text", problems("text_overlaps_text"))
-check("finds line through text", problems("line_through_text"))
-check(
-    "finds off-canvas shape",
-    any("net/out" in p["shapes"] for p in problems("off_canvas")),
-)
-
 # checkpoint / restore
 point = call("checkpoint", document=DOC, label="before delete")["id"]
 count = len(shapes())
@@ -240,10 +164,6 @@ call("remove_shapes", document=DOC, layer="net", shapes=["boxA", "r1"])
 restored = call("restore_checkpoint", id=point, document=DOC)
 check("restore brings shapes back", len(shapes()) == count, (count, len(shapes())))
 check("restored pixels", pixel(660, 460) == "ff0000ff", pixel(660, 460))
-check(
-    "connectors still tracked after restore",
-    call("update_connectors", document=DOC, layer="net")["updated"] == [name],
-)
 call("restore_checkpoint", id=restored["undo_with"], document=DOC)
 check("restore is itself undoable", len(shapes()) == count - 2, len(shapes()))
 
@@ -276,18 +196,6 @@ check(
     "#ff0000" in str(colours) and "#0000ff" in str(colours),
     colours,
 )
-
-# connectors stay clear of labels
-call("create_layer", document=DOC, name="stack", type="vectorlayer")
-for icon, y, name in (("switch", 20, "top"), ("server", 320, "bottom")):
-    call("place_icon", document=DOC, layer="stack", icon=icon, x=300, y=y, width=80,
-         label=name, name=name)
-for ends in (("top", "bottom"), ("bottom", "top")):
-    call("connect_shapes", document=DOC, layer="stack", arrow="both",
-         **{"from": ends[0], "to": ends[1]})
-crossed = call("layout_check", document=DOC, layer="stack")
-check("connectors skip labels",
-      not [p for p in crossed["problems"] if p["problem"] == "line_through_text"], crossed)
 
 # review fixes
 call("create_layer", document=DOC, name="rev", type="vectorlayer")
@@ -344,33 +252,20 @@ if dialog["open"]:
     time.sleep(1.0)
     check("dialog closed", not call("inspect_dialog")["open"])
 
-# edges: straight two-headed connector, rotation, bad input, saved file untouched
+# edges: unnamed shapes, rotation, bad input, saved file untouched
 call("create_document", width=400, height=300, name="diag-edge", resolution_dpi=72)
 DOC = "diag-edge"
 call("add_svg", document=DOC, layer="net", svg=(
     '<svg xmlns="http://www.w3.org/2000/svg" width="400pt" height="300pt" viewBox="0 0 400 300">'
     '<rect x="20" y="20" width="60" height="40" fill="#f00"/>'
     '<rect x="250" y="200" width="60" height="40" fill="#f00"/></svg>'))
-made = call("connect_shapes", document=DOC, layer="net", route="straight",
-            arrow="both", **{"from": 0, "to": 1})
-check("unnamed ends get names", sorted(shapes()) == ["mcp-conn-1", "shape-1", "shape-2"],
-      sorted(shapes()))
-call("transform_shapes", document=DOC, layer="net", shapes=["shape-1"], rotate=90)
-turned = shapes()["shape-1"]["bounds"]
+call("transform_shapes", document=DOC, layer="net", shapes=[0], rotate=90)
+turned = call("list_shapes", document=DOC, layer="net")["shapes"][0]["bounds"]
 check("rotate 90 swaps width and height",
       abs(turned["width"] - 40) < 1 and abs(turned["height"] - 60) < 1, turned)
 
 
-check("connector cannot be moved directly",
-      refused("transform_shapes", document=DOC, layer="net", shapes=["mcp-conn-1"], dx=5))
-check("self connection refused",
-      refused("connect_shapes", document=DOC, layer="net", **{"from": 0, "to": 0}))
-check("unknown icon refused", refused("place_icon", document=DOC, icon="nope", x=0, y=0))
 check("quit action refused", refused("trigger_action", name="file_quit"))
-call("remove_shapes", document=DOC, layer="net", shapes=["mcp-conn-1"])
-check("deleted connector stays deleted",
-      call("update_connectors", document=DOC, layer="net")["updated"] == [])
-
 saved = os.path.join(WORK, "edge.kra")
 call("save_document", document=DOC, path=saved)
 stamp = os.path.getmtime(saved), os.path.getsize(saved)

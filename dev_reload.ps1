@@ -30,7 +30,8 @@ Get-ChildItem $target -Filter '__pycache__' -Recurse -Directory -ErrorAction Sil
 
 $code = @'
 import importlib
-import krita_mcp.imaging, krita_mcp.ops
+import krita_mcp.compat, krita_mcp.imaging, krita_mcp.ops
+importlib.reload(krita_mcp.compat)
 importlib.reload(krita_mcp.imaging)
 importlib.reload(krita_mcp.ops)
 result = {"operations": len(krita_mcp.ops.OPS),

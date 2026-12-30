@@ -77,8 +77,4 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
               "columns": {"type": "integer"}, "rows": {"type": "integer"},
               "margin": number, "gutter": number, "append": boolean,
               "clear": boolean, "visible": boolean}),
-        tool("check_contrast",
-             "WCAG 2 contrast ratio of two colours with AA/AAA pass or fail.",
-             {"foreground": color, "background": color},
-             required=["foreground", "background"]),
     ]

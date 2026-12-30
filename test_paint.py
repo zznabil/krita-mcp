@@ -8,8 +8,6 @@ Krita must be running with the MCP Bridge plugin enabled. Only documents named
 paint-test* are created, and they are closed at the end.
 """
 
-import base64
-import json
 import os
 import shutil
 import struct
@@ -234,95 +232,6 @@ def hard_edges(client, tmp):
     check("a self-mirrored stroke is painted once", got.get("strokes") == 1, str(got))
 
 
-def sheets(client, tmp):
-    section("export_sprite_sheet")
-    doc = "paint-test-sheet"
-    new_doc(client, doc, 40, 30)
-    for name, color in (("a", "#ff0000"), ("b", "#00ff00"), ("c", "#0000ff")):
-        add_layer(client, doc, name, (0, 0, 20, 30), color)
-    path = os.path.join(tmp, "layers.png")
-    got, _ = client.ok(
-        "export_sprite_sheet",
-        {
-            "document": doc,
-            "path": path,
-            "layers": ["a", "b", "c"],
-            "columns": 2,
-            "padding": 4,
-        },
-    )
-    seen = image_pixels(client, path, [(5, 5), (49, 5), (5, 39), (49, 39), (42, 5)])
-    check(
-        "layers are laid out in order on a padded grid",
-        seen
-        == [
-            [84, 64],
-            RED,
-            [0, 255, 0, 255],
-            [0, 0, 255, 255],
-            [0, 0, 0, 0],
-            [0, 0, 0, 0],
-        ],
-        str(seen),
-    )
-    with open(got["json"], encoding="utf-8") as handle:
-        data = json.load(handle)
-    check(
-        "JSON lists every frame rectangle",
-        [(f["name"], f["x"], f["y"], f["w"], f["h"]) for f in data["frames"]]
-        == [("a", 0, 0, 40, 30), ("b", 44, 0, 40, 30), ("c", 0, 34, 40, 30)]
-        and data["size"] == {"w": 84, "h": 64},
-        str(data)[:300],
-    )
-    check(
-        "existing sheets, unanimated documents and bad input are refused",
-        refused(client, "export_sprite_sheet", document=doc, path=path, layers=["a"])
-        and refused(
-            client, "export_sprite_sheet", document=doc, path=os.path.join(tmp, "x.png")
-        )
-        and refused(
-            client,
-            "export_sprite_sheet",
-            document=doc,
-            path=os.path.join(tmp, "x.png"),
-            layers=["a"],
-            columns=0,
-        ),
-    )
-
-    doc = "paint-test-anim"
-    new_doc(client, doc, 40, 30)
-    files = [
-        write_png(os.path.join(tmp, "f%d.png" % i), 40, 30, color)
-        for i, color in enumerate(
-            ((255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255))
-        )
-    ]
-    client.ok("import_animation", {"document": doc, "files": files})
-    run(client, _find(doc) + "d.setCurrentTime(1)")
-    path = os.path.join(tmp, "anim.png")
-    got, _ = client.ok(
-        "export_sprite_sheet",
-        {
-            "document": doc,
-            "path": path,
-            "first_frame": 0,
-            "last_frame": 2,
-            "columns": 3,
-        },
-    )
-    seen = image_pixels(client, path, [(5, 5), (45, 5), (85, 5)])
-    check(
-        "animation frames are exported in time order",
-        seen == [[120, 30], RED, [0, 255, 0, 255], [0, 0, 255, 255]],
-        str(seen),
-    )
-    check(
-        "the current frame is restored",
-        run(client, _find(doc) + "result = d.currentTime()") == 1,
-    )
-
-
 def symmetry(client, tmp):
     section("paint_symmetry")
     doc = "paint-test-sym"
@@ -377,22 +286,10 @@ def symmetry(client, tmp):
 
 
 def tiling(client, tmp):
-    section("tile_preview and offset_wrap")
+    section("offset_wrap")
     doc = "paint-test-tile"
     new_doc(client, doc, 40, 30)
     add_layer(client, doc, "dot", (0, 0, 6, 6))
-    result = client.call("tile_preview", {"document": doc, "layer": "dot"})
-    block = test_mcp._image_of(result)
-    path = os.path.join(tmp, "tile.png")
-    with open(path, "wb") as handle:
-        handle.write(base64.b64decode(block["data"]))
-    seen = image_pixels(client, path, [(2, 2), (42, 2), (82, 62), (20, 15)])
-    check(
-        "tile_preview repeats the layer 3x3",
-        seen[0] == [120, 90] and seen[1:4] == [RED] * 3 and seen[4][3] == 0,
-        str(seen),
-    )
-
     whole = _find(doc) + (
         "d.waitForDone()\nresult = bytes(d.nodeByName('dot')"
         ".pixelData(0, 0, 40, 30)).hex()"
@@ -485,7 +382,6 @@ def comparing(client, tmp):
 
 SECTIONS = {
     "gradient": gradient,
-    "sheets": sheets,
     "symmetry": symmetry,
     "tiling": tiling,
     "compare": comparing,

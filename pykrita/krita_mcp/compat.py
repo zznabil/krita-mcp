@@ -12,11 +12,13 @@ try:
         QIODeviceBase,
         QLineF,
         QObject,
+        QPoint,
         QPointF,
         QRect,
         QRectF,
         Qt,
         QTimer,
+        QUuid,
         pyqtSignal,
     )
     from PyQt6.QtGui import (
@@ -114,11 +116,13 @@ except ImportError:
         QEventLoop,
         QLineF,
         QObject,
+        QPoint,
         QPointF,
         QRect,
         QRectF,
         Qt,
         QTimer,
+        QUuid,
         pyqtSignal,
     )
     from PyQt5.QtGui import (

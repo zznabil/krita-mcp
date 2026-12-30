@@ -209,7 +209,7 @@ def main():
         reply = client.request("tools/list", {}, timeout=15)
         tools = reply.get("result", {}).get("tools", [])
         check("tools/list returns the grouped tools, under 20",
-              [t["name"] for t in tools] == [*toolset.GROUPS, toolset.SOLO]
+              [t["name"] for t in tools] == [*toolset.GROUPS, *toolset.SOLO]
               and len(tools) < 20, str([t["name"] for t in tools]))
         check("every tool has a schema",
               all(t.get("inputSchema", {}).get("type") == "object" for t in tools))

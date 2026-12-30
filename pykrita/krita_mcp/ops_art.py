@@ -2,7 +2,6 @@
 
 import math
 import os
-import uuid
 
 from .compat import (
     QColor,

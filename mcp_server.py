@@ -16,7 +16,6 @@ import http.client
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import threading
@@ -26,21 +25,12 @@ import svgprep
 import toolset
 import tools_art
 import tools_diagram
-import tools_biz
-import tools_edu
-import tools_layout
-import tools_look
-import tools_manga
-import tools_motion
 import tools_paint
-import tools_plan
 import tools_publish
-import tools_story
 import tools_studio
-import tools_trade
 
 SERVER_NAME = "krita"
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "3.0.0"
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 PREFERRED_PROTOCOL = "2025-06-18"
@@ -862,6 +852,24 @@ TOOLS = [
          {"name": {"type": "string"}, "close_after": {"type": "number"}},
          required=["name"]),
 
+    tool("api",
+         "Call any Krita scripting method on any Krita object. Discover level "
+         "by level: no arguments lists classes, `target` alone lists its "
+         "method names, `help` gives the signatures of methods whose name "
+         "contains it (in `target`, or everywhere) without calling. Targets: krita, window, view, canvas, document, node, "
+         "node:<layer>, selection, a class name (method \"new\" builds a "
+         "Selection, InfoObject, ManagedColor or Filter) or a $handle from an "
+         "earlier result. Arguments are positional: colours \"#rrggbb\", "
+         "points [x,y], rects [x,y,w,h], paths [[x,y],...,\"Z\"], layers by "
+         "name.",
+         {"target": {"type": "string"},
+          "method": {"type": "string"},
+          "help": {"type": "string"},
+          "params": {"type": "array"},
+          "document": DOCUMENT_PROP,
+          "overwrite": {"type": "boolean",
+                        "description": "Let saveAs/exportImage replace a file."}}),
+
     tool("run_python",
          "Execute Python inside Krita with the full libkis API, for anything "
          "the other tools do not cover. `Krita`, `krita` (the instance) and "
@@ -877,9 +885,8 @@ TOOLS = [
          {}),
 ]
 
-for _extension in (tools_biz, tools_diagram, tools_art, tools_layout, tools_publish, tools_paint, tools_manga, tools_studio,
-                   tools_plan, tools_edu, tools_story,
-                   tools_look, tools_motion, tools_trade):
+for _extension in (tools_diagram, tools_art, tools_publish,
+                   tools_paint, tools_studio):
     TOOLS += _extension.build(tool, DOCUMENT_PROP, LAYER_PROP)
 
 TOOLS_BY_NAME = {t["name"]: t for t in TOOLS}
@@ -1228,17 +1235,17 @@ class Server:
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             "instructions": (
-                "Drives Krita. Tools group actions: call {action, args}; "
-                "{action: 'help', args: {action}} gives an action's full "
-                "schema. If Krita does not answer, call app `start_krita`. For "
-                "diagrams and labels use vector layers: diagram "
-                "`build_diagram`, or vector `add_svg`, `list_shapes`, "
-                "`edit_text`. To only convert an SVG or .kra file, export "
-                "`render`. Pixels: paint `draw`. Check your work with inspect "
-                "`get_image`. Replacing files: set "
-                "overwrite=true only for files you made in this task or when "
-                "the user asked; otherwise ask first. Keep the user's original: "
-                "`save_document` without a path overwrites the opened file, so "
+                "Drives Krita with its own tools. Grouped tools take {action, "
+                "args}; {action: 'help', args: {action}} gives an action's "
+                "full schema. `api` calls any Krita scripting method: omit "
+                "`method` to list a target's method names, or pass `help`. Menu commands: app "
+                "`list_actions`, `trigger_action`. If Krita does not answer, "
+                "call app `start_krita`. To only convert an SVG or .kra file, "
+                "export `render`. Check your work with inspect `get_image`. "
+                "Replacing files: set overwrite=true only for files you made "
+                "in this task or when the user asked; otherwise ask first. "
+                "Keep the user's original: saving without a path overwrites "
+                "the opened file, so "
                 "save to a new path unless they asked you to update it."
             ),
         }
@@ -1394,7 +1401,7 @@ def main():
     if args.list_tools:
         for group, (_, actions) in toolset.GROUPS.items():
             print("{0}: {1}".format(group, " ".join(actions)))
-        print(toolset.SOLO)
+        print("\n".join(toolset.SOLO))
         return 0
     if args.selftest:
         return cli_selftest()

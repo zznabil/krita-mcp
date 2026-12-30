@@ -1,5 +1,5 @@
-"""Diagram helpers: checkpoints, layout check, shape edits, connectors, icons,
-animation frames and dialogs. Coordinates in and out are document pixels.
+"""Checkpoints, shape move/style/align, animation frames, menu actions and
+dialogs. Coordinates in and out are document pixels.
 """
 
 import json
@@ -9,9 +9,8 @@ import re
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from xml.sax.saxutils import quoteattr
 
-from .compat import QByteArray, QPointF, QRectF, QTimer, QTransform, QtWidgets
+from .compat import QRectF, QTransform, QtWidgets
 from .ops import (
     _text_elements,
     OPS,
@@ -40,9 +39,7 @@ from .ops import (
     resolve_document,
 )
 
-CONNECTOR_NOTE = "krita_mcp/connectors"
-CONNECTOR_PREFIX = "mcp-conn-"
-LABEL_SUFFIX = "-label"
+_LIMIT = 1e6
 
 
 # --------------------------------------------------------------------------
@@ -192,23 +189,6 @@ def _restack(shapes):
         shape.update()
 
 
-def _unique_name(shapes, base):
-    taken = {s.name() for s in shapes}
-    number = 1
-    while "%s%d" % (base, number) in taken:
-        number += 1
-    return "%s%d" % (base, number)
-
-
-def _named(shapes, shape):
-    """Name of a shape, giving it one first if it has none or shares it."""
-    name = shape.name()
-    if not name or sum(1 for s in shapes if s.name() == name) > 1:
-        name = _unique_name(shapes, "shape-")
-        shape.setName(name)
-    return name
-
-
 def _by_name(shapes, name):
     return next((s for s in shapes if s.name() == name), None)
 
@@ -227,252 +207,6 @@ def _refs(params, shapes):
 
 
 # --------------------------------------------------------------------------
-# connectors
-# --------------------------------------------------------------------------
-
-
-def _read_connectors(doc):
-    raw = bytes(doc.annotation(CONNECTOR_NOTE) or b"")
-    return json.loads(raw.decode("utf-8")) if raw else []
-
-
-def _write_connectors(doc, entries):
-    doc.setAnnotation(
-        CONNECTOR_NOTE,
-        "MCP connectors",
-        QByteArray(json.dumps(entries).encode("utf-8")),
-    )
-
-
-def _layer_key(node):
-    return str(node.uniqueId().toString())
-
-
-def _clip(rect, target):
-    """Point where the line from the centre of rect towards target leaves it."""
-    c = rect.center()
-    dx, dy = target.x() - c.x(), target.y() - c.y()
-    if not dx and not dy:
-        return c
-    tx = rect.width() / 2.0 / abs(dx) if dx else float("inf")
-    ty = rect.height() / 2.0 / abs(dy) if dy else float("inf")
-    t = min(tx, ty, 1.0)
-    return QPointF(c.x() + dx * t, c.y() + dy * t)
-
-
-def _route(a, b, route):
-    ca, cb = a.center(), b.center()
-    if route == "straight":
-        return [_clip(a, cb), _clip(b, ca)]
-    gap_x = max(b.left() - a.right(), a.left() - b.right())
-    gap_y = max(b.top() - a.bottom(), a.top() - b.bottom())
-    if route == "loop":  # a cycle's return edge stays clear of the forward row
-        clear = max(16.0, min(a.height(), b.height()) * 0.4)
-        if gap_x >= gap_y:
-            y = max(a.bottom(), b.bottom()) + clear
-            return [QPointF(ca.x(), a.bottom()), QPointF(ca.x(), y),
-                    QPointF(cb.x(), y), QPointF(cb.x(), b.bottom())]
-        x = max(a.right(), b.right()) + clear
-        return [QPointF(a.right(), ca.y()), QPointF(x, ca.y()),
-                QPointF(x, cb.y()), QPointF(b.right(), cb.y())]
-    if gap_x >= gap_y:
-        right = cb.x() >= ca.x()
-        p = QPointF(a.right() if right else a.left(), ca.y())
-        q = QPointF(b.left() if right else b.right(), cb.y())
-        mid = (p.x() + q.x()) / 2.0
-        points = [p, QPointF(mid, p.y()), QPointF(mid, q.y()), q]
-    else:
-        down = cb.y() >= ca.y()
-        p = QPointF(ca.x(), a.bottom() if down else a.top())
-        q = QPointF(cb.x(), b.top() if down else b.bottom())
-        mid = (p.y() + q.y()) / 2.0
-        points = [p, QPointF(p.x(), mid), QPointF(q.x(), mid), q]
-    # A nearly aligned pair gets one straight line, not a tiny jog.
-    if abs(p.y() - q.y()) < 4:
-        level = (p.y() + q.y()) / 2.0
-        return [QPointF(p.x(), level), QPointF(q.x(), level)]
-    if abs(p.x() - q.x()) < 4:
-        level = (p.x() + q.x()) / 2.0
-        return [QPointF(level, p.y()), QPointF(level, q.y())]
-    return points
-
-
-def _arrow_head(tip, tail, size, colour):
-    angle = math.atan2(tip.y() - tail.y(), tip.x() - tail.x())
-    corners = [tip]
-    for side in (-1, 1):
-        corners.append(
-            QPointF(
-                tip.x() - size * math.cos(angle + side * 0.45),
-                tip.y() - size * math.sin(angle + side * 0.45),
-            )
-        )
-    d = "M" + " L".join("%.2f %.2f" % (p.x(), p.y()) for p in corners) + " Z"
-    return '<path d="%s" fill=%s stroke="none"/>' % (d, quoteattr(colour))
-
-
-def _past(points, label):
-    """Move the first point beyond a label its first segment would cross."""
-    p, q = points[0], points[1]
-    box = label.adjusted(-3, -3, 3, 3)
-    enter, leave = 0.0, 1.0
-    for start, delta, low, high in (
-        (p.x(), q.x() - p.x(), box.left(), box.right()),
-        (p.y(), q.y() - p.y(), box.top(), box.bottom()),
-    ):
-        if delta:
-            near, far = sorted(((low - start) / delta, (high - start) / delta))
-            enter, leave = max(enter, near), min(leave, far)
-        elif not low <= start <= high:
-            return points
-    if enter >= leave or leave >= 1.0:
-        return points
-    moved = QPointF(p.x() + (q.x() - p.x()) * leave, p.y() + (q.y() - p.y()) * leave)
-    return [moved] + points[1:]
-
-
-def _connector_svg(doc, entry, start, end, labels):
-    k = 1.0 / _scale_to_px(doc)
-    points = _route(start, end, entry["route"])
-    if labels[0] is not None:
-        points = _past(points, labels[0])
-    if labels[1] is not None:
-        points = _past(points[::-1], labels[1])[::-1]
-    points = [QPointF(p.x() * k, p.y() * k) for p in points]
-    width = entry["width"] * k
-    size = max(10.0, entry["width"] * 4.0) * k
-    colour = entry["stroke"]
-    heads = []
-    line = list(points)
-    # Stop the line inside the head so its square end does not poke out.
-    for end_index, prev_index, wanted in (
-        (-1, -2, entry["arrow"] in ("end", "both")),
-        (0, 1, entry["arrow"] == "both"),
-    ):
-        if not wanted:
-            continue
-        tip, tail = points[end_index], points[prev_index]
-        heads.append(_arrow_head(tip, tail, size, colour))
-        length = math.hypot(tip.x() - tail.x(), tip.y() - tail.y())
-        if length > size * 0.7:
-            t = size * 0.7 / length
-            line[end_index] = QPointF(
-                tip.x() + (tail.x() - tip.x()) * t, tip.y() + (tail.y() - tip.y()) * t
-            )
-    d = "M" + " L".join("%.2f %.2f" % (p.x(), p.y()) for p in line)
-    body = '<g id=%s><path d="%s" fill="none" stroke=%s stroke-width="%.3f"/>%s</g>' % (
-        quoteattr(entry["id"]),
-        d,
-        quoteattr(colour),
-        width,
-        "".join(heads),
-    )
-    return _wrap_svg(doc, body)
-
-
-def _draw_connector(doc, node, entry):
-    """Add or redraw one connector. False when an end is missing."""
-    shapes = _shapes(node)
-    a, b = _by_name(shapes, entry["from"]), _by_name(shapes, entry["to"])
-    if a is None or b is None:
-        return False
-    old = _by_name(shapes, entry["id"])
-    labels = [
-        None if text is None else _rect_px(doc, text)
-        for text in (
-            _by_name(shapes, entry["from"] + LABEL_SUFFIX),
-            _by_name(shapes, entry["to"] + LABEL_SUFFIX),
-        )
-    ]
-    svg = _connector_svg(doc, entry, _rect_px(doc, a), _rect_px(doc, b), labels)
-    position = shapes.index(old) if old is not None else 0
-    if old is not None:
-        shapes.remove(old)
-        old.remove()
-    else:
-        # New connectors go underneath the boxes, but above any backdrop.
-        position = min(shapes.index(a), shapes.index(b))
-    added = node.addShapesFromSvg(svg)
-    if not added:
-        raise OpError("Krita could not draw the connector.")
-    added[0].setName(entry["id"])
-    shapes.insert(position, added[0])
-    _restack(shapes)
-    return True
-
-
-def _reroute(doc, node):
-    """Redraw this layer's connectors; drop those whose line was deleted."""
-    entries = _read_connectors(doc)
-    key = _layer_key(node)
-    kept, updated, orphaned = [], [], []
-    for entry in entries:
-        if entry["layer"] != key:
-            kept.append(entry)
-        elif _by_name(_shapes(node), entry["id"]) is None:
-            continue
-        else:
-            kept.append(entry)
-            (updated if _draw_connector(doc, node, entry) else orphaned).append(
-                entry["id"]
-            )
-    if entries:
-        _write_connectors(doc, kept)
-    return updated, orphaned
-
-
-@op("connect_shapes", timeout=120.0, mutates=True)
-def op_connect_shapes(params):
-    doc = resolve_document(params.get("document"))
-    node = _vector_layer(doc, params.get("layer"))
-    shapes = _shapes(node)
-    a = _find_shape(shapes, _req(params, "from"))
-    b = _find_shape(shapes, _req(params, "to"))
-    if a == b:
-        raise OpError("from and to must be different shapes")
-    route = str(_arg(params, "route", "elbow"))
-    arrow = str(_arg(params, "arrow", "end"))
-    if route not in ("straight", "elbow") or arrow not in ("none", "end", "both"):
-        raise OpError("route is straight or elbow; arrow is none, end or both")
-    name = str(_arg(params, "name", "")) or _unique_name(shapes, CONNECTOR_PREFIX)
-    if _by_name(shapes, name) is not None:
-        raise OpError("A shape named {0!r} already exists.".format(name))
-    entry = {
-        "id": name,
-        "layer": _layer_key(node),
-        "from": _named(shapes, a),
-        "to": _named(shapes, b),
-        "route": route,
-        "arrow": arrow,
-        "stroke": str(_arg(params, "stroke", "#333333")),
-        "width": _as_float(_arg(params, "stroke_width", 2), "stroke_width"),
-    }
-    _draw_connector(doc, node, entry)
-    _write_connectors(
-        doc,
-        [
-            e
-            for e in _read_connectors(doc)
-            if (e["layer"], e["id"]) != (entry["layer"], name)
-        ]
-        + [entry],
-    )
-    result = _finish(doc, node)
-    result["connector"] = name
-    return result
-
-
-@op("update_connectors", timeout=120.0, mutates=True)
-def op_update_connectors(params):
-    doc = resolve_document(params.get("document"))
-    node = _vector_layer(doc, params.get("layer"))
-    updated, orphaned = _reroute(doc, node)
-    result = _finish(doc, node)
-    result.update(updated=updated, orphaned=orphaned)
-    return result
-
-
-# --------------------------------------------------------------------------
 # move / resize / rotate / restyle
 # --------------------------------------------------------------------------
 
@@ -483,12 +217,6 @@ def op_transform_shapes(params):
     node = _vector_layer(doc, params.get("layer"))
     shapes = _shapes(node)
     targets = _refs(params, shapes)
-    connectors = {
-        e["id"] for e in _read_connectors(doc) if e["layer"] == _layer_key(node)
-    }
-    if any(s.name() in connectors for s in targets):
-        raise OpError("Connectors follow their ends; move the shapes they join.")
-
     def number(key, default):
         return _as_float(_arg(params, key, default), key)
 
@@ -519,31 +247,13 @@ def op_transform_shapes(params):
         0 if params.get("y") is None else number("y", 0) * k - box.y(),
     )
 
-    # Icon labels travel with their icon but keep their size.
-    labels = []
-    for shape in targets:
-        label = _by_name(shapes, shape.name() + LABEL_SUFFIX)
-        if label is not None and label not in targets:
-            centre = shape.boundingBox().center()
-            bottom = shape.boundingBox().bottom()
-            moved = change.mapRect(shape.boundingBox())
-            labels.append(
-                (label, moved.center().x() - centre.x(), moved.bottom() - bottom)
-            )
     # update() before as well as after, or the old place is not repainted.
     for shape in targets:
         shape.update()
         shape.setTransformation(shape.transformation() * change)
         shape.update()
-    for label, lx, ly in labels:
-        label.update()
-        label.setTransformation(label.transformation() * QTransform().translate(lx, ly))
-        label.update()
     doc.waitForDone()
-    updated, _orphaned = _reroute(doc, node)
-    result = _finish(doc, node)
-    result["connectors_updated"] = updated
-    return result
+    return _finish(doc, node)
 
 
 def _local(tag):
@@ -614,13 +324,8 @@ def op_style_shapes(params):
     if not changes and not sizes:
         raise OpError("Give at least one of fill, stroke, stroke_width, font_size.")
 
-    entries = _read_connectors(doc)
-    key = _layer_key(node)
-    joined = {e["id"]: e for e in entries if e["layer"] == key}
     plans = []
     for shape in targets:
-        if shape.name() in joined:
-            continue
         svg = shape.toSvg()
         if "url(#" in svg:
             raise OpError(
@@ -654,23 +359,144 @@ def op_style_shapes(params):
         shapes[position] = added[0]
     _restack(shapes)
 
-    connector_hits = [joined[s.name()] for s in targets if s.name() in joined]
-    for entry in connector_hits:
-        if "stroke" in changes:
-            entry["stroke"] = changes["stroke"]
-        if "stroke_width" in sizes:
-            entry["width"] = _as_float(params["stroke_width"], "stroke_width")
-        _draw_connector(doc, node, entry)
-    if connector_hits:
-        _write_connectors(doc, entries)
     doc.waitForDone()
-    _reroute(doc, node)
     return _finish(doc, node)
 
 
 # --------------------------------------------------------------------------
-# layout check
+# align
 # --------------------------------------------------------------------------
+
+
+def _num(value, key, low=-_LIMIT, high=_LIMIT):
+    number = _as_float(value, key)
+    if not math.isfinite(number) or not low <= number <= high:
+        raise OpError(
+            "{0} must be between {1:g} and {2:g}, got {3!r}".format(
+                key, low, high, value
+            )
+        )
+    return number
+
+
+def _show(doc):
+    """Make the image current: vector layers repaint from a short timer, which
+    needs event-loop time (the same pump the bridge uses after closing)."""
+    doc.setModified(True)
+    _repaint(doc)
+
+
+def _require_editable(doc, node):
+    current = node
+    while current is not None and current.parentNode() is not None:
+        if current.locked():
+            raise OpError("Layer {0!r} is locked.".format(current.name()))
+        current = current.parentNode()
+
+
+@op("align_shapes", timeout=120.0, mutates=True)
+def op_align_shapes(params):
+    doc = resolve_document(params.get("document"))
+    node = _vector_layer(doc, params.get("layer"))
+    _require_editable(doc, node)
+    align = params.get("align")
+    distribute = params.get("distribute")
+    if not align and not distribute:
+        raise OpError("Give align, distribute or both.")
+    if align and align not in (
+        "left",
+        "right",
+        "top",
+        "bottom",
+        "center_x",
+        "center_y",
+    ):
+        raise OpError("align is left, right, top, bottom, center_x or center_y")
+    if distribute and distribute not in ("horizontal", "vertical"):
+        raise OpError("distribute is horizontal or vertical")
+    gap = None if params.get("gap") is None else _num(params["gap"], "gap", 0, 1e5)
+    if gap is not None and not distribute:
+        raise OpError("gap goes with distribute.")
+    horizontal = distribute == "horizontal"
+    if align and distribute and horizontal == (align in ("left", "right", "center_x")):
+        raise OpError(
+            "align {0} and distribute {1} move along the same axis and would "
+            "undo each other.".format(align, distribute)
+        )
+
+    shapes = _shapes(node)
+    refs = _req(params, "shapes")
+    if not isinstance(refs, list) or not refs:
+        raise OpError("shapes must be a non-empty list of names or indexes")
+    targets = []
+    for ref in refs:
+        shape = _find_shape(shapes, ref)
+        if shape not in targets:
+            targets.append(shape)
+    if len(targets) < 2:
+        raise OpError("Need at least two shapes.")
+
+    units = []
+    for shape in targets:
+        units.append(
+            {"shape": shape, "box": _rect_px(doc, shape), "dx": 0.0, "dy": 0.0}
+        )
+
+    if align:
+        union = units[0]["box"]
+        for unit in units[1:]:
+            union = union.united(unit["box"])
+        for unit in units:
+            box = unit["box"]
+            if align == "left":
+                unit["dx"] = union.left() - box.left()
+            elif align == "right":
+                unit["dx"] = union.right() - box.right()
+            elif align == "center_x":
+                unit["dx"] = union.center().x() - box.center().x()
+            elif align == "top":
+                unit["dy"] = union.top() - box.top()
+            elif align == "bottom":
+                unit["dy"] = union.bottom() - box.bottom()
+            else:
+                unit["dy"] = union.center().y() - box.center().y()
+
+    if distribute:
+
+        def low(u):
+            return u["box"].left() if horizontal else u["box"].top()
+
+        def extent(u):
+            return u["box"].width() if horizontal else u["box"].height()
+
+        order = sorted(units, key=lambda u: low(u) + extent(u) / 2.0)
+        space = gap
+        if space is None:
+            end = max(low(u) + extent(u) for u in order)
+            space = (end - low(order[0]) - sum(extent(u) for u in order)) / (
+                len(order) - 1
+            )
+        at = low(order[0])
+        for unit in order:
+            unit["dx" if horizontal else "dy"] = at - low(unit)
+            at += extent(unit) + space
+
+    k = 1.0 / _scale_to_px(doc)
+    for unit in units:
+        move = QTransform().translate(unit["dx"] * k, unit["dy"] * k)
+        shape = unit["shape"]
+        shape.update()  # repaint where it was, too
+        shape.setTransformation(shape.transformation() * move)
+        shape.update()
+    doc.waitForDone()
+    _show(doc)
+    result = {
+        "layer": node.name(),
+        "shapes": _shape_list(doc, node),
+    }
+    if distribute:
+        result["gap"] = round(space, 2)
+    return result
 
 
 def _walk_layers(node):
@@ -684,247 +510,9 @@ def _walk_layers(node):
                 yield inner
 
 
-def _segments(doc, shape):
-    """Line segments of an open straight-edged path, or None for other shapes."""
-    if shape.type() != "KoPathShape":
-        return None
-    svg = shape.toSvg()
-    match = re.search(r'<path[^>]*?\sd="([^"]*)"', svg)
-    if not match or re.search(r"[^MLml0-9eE.,+\-\s]", match.group(1)):
-        return None
-    numbers = [
-        float(n) for n in re.findall(r"-?\d+(?:\.\d+)?(?:[eE]-?\d+)?", match.group(1))
-    ]
-    transform = shape.absoluteTransformation()
-    k = _scale_to_px(doc)
-    points = []
-    for i in range(0, len(numbers) - 1, 2):
-        p = transform.map(QPointF(numbers[i], numbers[i + 1]))
-        points.append((p.x() * k, p.y() * k))
-    return list(zip(points, points[1:]))
-
-
-def _segment_hits(segment, rect):
-    """Liang-Barsky: does the segment pass through the rectangle?"""
-    (x0, y0), (x1, y1) = segment
-    dx, dy = x1 - x0, y1 - y0
-    low, high = 0.0, 1.0
-    for p, q in (
-        (-dx, x0 - rect.left()),
-        (dx, rect.right() - x0),
-        (-dy, y0 - rect.top()),
-        (dy, rect.bottom() - y0),
-    ):
-        if p == 0:
-            if q < 0:
-                return False
-            continue
-        t = q / p
-        if p < 0:
-            low = max(low, t)
-        else:
-            high = min(high, t)
-        if low > high:
-            return False
-    return True
-
-
-def _collect(doc, layer_name, shape, out, connectors):
-    if shape.name() in connectors:
-        for part in shape.children():
-            segments = _segments(doc, part)
-            if segments:
-                out["lines"].append((layer_name, shape.name(), segments))
-        return
-    if shape.type() == "groupshape":
-        out["items"].append(
-            (layer_name, shape.name() or "group", "box", _rect_px(doc, shape))
-        )
-        return
-    if shape.type() == "KoSvgTextShapeID":
-        out["items"].append(
-            (layer_name, shape.name() or "text", "text", _rect_px(doc, shape))
-        )
-        return
-    segments = _segments(doc, shape)
-    if segments is not None:
-        out["lines"].append((layer_name, shape.name() or "line", segments))
-    else:
-        out["items"].append(
-            (layer_name, shape.name() or "shape", "box", _rect_px(doc, shape))
-        )
-
-
-@op("layout_check", timeout=120.0)
-def op_layout_check(params):
-    doc = resolve_document(params.get("document"))
-    if params.get("layer"):
-        layers = [_vector_layer(doc, params["layer"])]
-    else:
-        layers = list(_walk_layers(doc.rootNode()))
-    tolerance = _as_float(_arg(params, "tolerance", 1.0), "tolerance")
-    connectors = {(e["layer"], e["id"]) for e in _read_connectors(doc)}
-    found = {"items": [], "lines": []}
-    for node in layers:
-        mine = {name for layer, name in connectors if layer == _layer_key(node)}
-        for index, shape in enumerate(_shapes(node)):
-            before = len(found["items"])
-            _collect(doc, node.name(), shape, found, mine)
-            # Unnamed shapes are reported by their list_shapes index.
-            if not shape.name() and len(found["items"]) > before:
-                layer, _n, kind, rect = found["items"][-1]
-                found["items"][-1] = (layer, "#%d" % index, kind, rect)
-
-    canvas = QRectF(0, 0, doc.width(), doc.height())
-    grown = canvas.adjusted(-tolerance, -tolerance, tolerance, tolerance)
-    problems = []
-
-    def report(kind, *names):
-        problems.append({"problem": kind, "shapes": list(names)})
-
-    items = found["items"]
-    for layer, name, kind, rect in items:
-        # A full-canvas backdrop is fine; anything else must sit inside.
-        if not grown.contains(rect) and not rect.contains(canvas):
-            report("off_canvas", "%s/%s" % (layer, name))
-
-    def overlaps(a, b):
-        both = a.intersected(b)
-        return both.width() > tolerance and both.height() > tolerance
-
-    def inside(inner, outer):
-        return outer.adjusted(-tolerance, -tolerance, tolerance, tolerance).contains(
-            inner
-        )
-
-    for i, (layer_a, name_a, kind_a, a) in enumerate(items):
-        for layer_b, name_b, kind_b, b in items[i + 1 :]:
-            if not overlaps(a, b):
-                continue
-            pair = ("%s/%s" % (layer_a, name_a), "%s/%s" % (layer_b, name_b))
-            if kind_a == "text" and kind_b == "text":
-                report("text_overlaps_text", *pair)
-            elif kind_a == "text" or kind_b == "text":
-                text, box = (a, b) if kind_a == "text" else (b, a)
-                if not inside(text, box):
-                    report("text_crosses_box_edge", *pair)
-            # Panel rows may slant and thought trails touch their balloon.
-            elif layer_a == layer_b and layer_a in ("Panels", "Balloons"):
-                continue
-            elif not inside(a, b) and not inside(b, a):
-                report("boxes_partly_overlap", *pair)
-    for layer, name, segments in found["lines"]:
-        for text_layer, text_name, kind, rect in items:
-            if kind != "text":
-                continue
-            core = rect.adjusted(tolerance, tolerance, -tolerance, -tolerance)
-            if any(_segment_hits(s, core) for s in segments):
-                report(
-                    "line_through_text",
-                    "%s/%s" % (layer, name),
-                    "%s/%s" % (text_layer, text_name),
-                )
-    return {
-        "checked": len(items) + len(found["lines"]),
-        "problem_count": len(problems),
-        "problems": problems,
-    }
-
-
 # --------------------------------------------------------------------------
 # icons
 # --------------------------------------------------------------------------
-
-
-@op("place_icon", timeout=120.0, mutates=True)
-def op_place_icon(params):
-    doc = resolve_document(params.get("document"))
-    root = ET.fromstring(str(_req(params, "svg")))
-    box = (root.get("viewBox") or "").replace(",", " ").split()
-    if len(box) == 4:
-        vx, vy, vw, vh = [float(n) for n in box]
-    else:
-        vx = vy = 0.0
-        vw, vh = [
-            float(re.match(r"[\d.]+", root.get(a, "64")).group())
-            for a in ("width", "height")
-        ]
-    k = 1.0 / _scale_to_px(doc)
-    width = _as_float(_arg(params, "width", 96), "width")
-    scale = width * k / vw
-    x, y = _as_float(_req(params, "x"), "x") * k, _as_float(_req(params, "y"), "y") * k
-
-    ref = params.get("layer")
-    node = None
-    if ref:
-        try:
-            node = _vector_layer(doc, ref)
-        except OpError as exc:
-            if exc.kind != "not_found" or "/" in ref:
-                raise
-    else:
-        active = doc.activeNode()
-        if active is not None and active.type() == "vectorlayer":
-            node = active
-    if node is None:
-        node = doc.createVectorLayer(str(ref or "Vector"))
-        doc.rootNode().addChildNode(node, None)
-
-    shapes = _shapes(node)
-    name = str(_arg(params, "name", "")) or _unique_name(
-        shapes, str(_arg(params, "icon", "icon")) + "-"
-    )
-    if _by_name(shapes, name) is not None:
-        raise OpError("A shape named {0!r} already exists.".format(name))
-    # Keep the root's inherited paint (fill, stroke...) on the group.
-    paint = "".join(
-        " %s=%s" % (k_, quoteattr(v))
-        for k_, v in root.attrib.items()
-        if k_.startswith(("fill", "stroke", "color", "opacity", "style", "font"))
-    )
-    inner = "".join(
-        ET.tostring(child, encoding="unicode")
-        for child in root
-        if _local(child.tag) not in ("title", "desc", "metadata")
-    )
-    body = (
-        '<g id=%s transform="translate(%.4f %.4f) scale(%.6f) translate(%g %g)">'
-        "<g%s>%s</g></g>"
-    ) % (quoteattr(name), x, y, scale, -vx, -vy, paint, inner)
-    top = max([s.zIndex() for s in shapes], default=-1)
-    added = node.addShapesFromSvg(_wrap_svg(doc, body))
-    if not added:
-        raise OpError("Krita parsed no shapes from that icon.")
-    added[0].setName(name)
-    added[0].setZIndex(top + 1)
-    added[0].update()
-    label = params.get("label")
-    if label:
-        size = (
-            _as_float(
-                _arg(params, "font_size", max(14, round(width * 0.2))), "font_size"
-            )
-            * k
-        )
-        body = (
-            '<text id=%s x="%.3f" y="%.3f" font-size="%.3f" text-anchor="middle" font-family="Arial" '
-            'fill="#000000">%s</text>'
-        ) % (
-            quoteattr(name + LABEL_SUFFIX),
-            x + width * k / 2.0,
-            y + vh * scale + size * 1.2,
-            size,
-            str(label).replace("&", "&amp;").replace("<", "&lt;"),
-        )
-        text = node.addShapesFromSvg(_wrap_svg(doc, body))
-        if text:
-            text[0].setName(name + LABEL_SUFFIX)
-            text[0].setZIndex(top + 2)
-            text[0].update()
-    doc.setActiveNode(node)
-    result = _finish(doc, node)
-    result["icon_shape"] = name
-    return result
 
 
 # --------------------------------------------------------------------------

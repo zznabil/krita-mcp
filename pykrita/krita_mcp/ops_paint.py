@@ -1,6 +1,5 @@
 """Paint operations: gradients, sprite sheets, symmetry, tiling, comparison."""
 
-import json
 import math
 import os
 
@@ -12,7 +11,6 @@ from .compat import (
     QPointF,
     QRadialGradient,
     QRect,
-    QtCompat as Qt,
 )
 from . import imaging
 from .imaging import parse_color
@@ -168,116 +166,6 @@ def op_fill_gradient(params):
 # --------------------------------------------------------------------------
 
 
-def _is_animated(node):
-    return any(c.animated() or _is_animated(c) for c in node.childNodes())
-
-
-@op("export_sprite_sheet", timeout=600.0)
-def op_export_sprite_sheet(params):
-    doc = resolve_document(params.get("document"))
-    target = _abspath(_req(params, "path"))
-    if not target.lower().endswith(".png"):
-        raise OpError("path must end in .png")
-    data_path = os.path.splitext(target)[0] + ".json"
-    width, height = doc.width(), doc.height()
-
-    layers = params.get("layers")
-    if layers is not None:
-        if not isinstance(layers, (list, tuple)) or not layers:
-            raise OpError("layers must be a non-empty array of layer references")
-        nodes = [resolve_node(doc, ref) for ref in layers]
-        names = [n.name() for n in nodes]
-        count = len(nodes)
-    else:
-        if (
-            params.get("first_frame") is None
-            and params.get("last_frame") is None
-            and not _is_animated(doc.rootNode())
-        ):
-            raise OpError(
-                "The document has no animation. Pass `layers` to "
-                "make a sheet from layers."
-            )
-        first = _as_int(
-            _arg(params, "first_frame", doc.fullClipRangeStartTime()), "first_frame"
-        )
-        last = _as_int(
-            _arg(params, "last_frame", doc.fullClipRangeEndTime()), "last_frame"
-        )
-        if first < 0 or last < first:
-            raise OpError("first_frame must be 0 or more and not after last_frame")
-        count = last - first + 1
-        names = None
-    if count > 1000:
-        raise OpError("A sheet holds at most 1000 frames.")
-    columns = _as_int(_arg(params, "columns", math.ceil(math.sqrt(count))), "columns")
-    padding = _as_int(_arg(params, "padding", 0), "padding")
-    if columns < 1 or not 0 <= padding <= 1000:
-        raise OpError("columns must be at least 1 and padding 0-1000")
-    columns = min(columns, count)
-    rows = (count + columns - 1) // columns
-    sheet_width = columns * width + (columns - 1) * padding
-    sheet_height = rows * height + (rows - 1) * padding
-    _check_area(sheet_width, sheet_height)
-    _guard_overwrite(target, params)
-    _guard_overwrite(data_path, params)
-    _ensure_parent_dir(target)
-
-    sheet = QImage(sheet_width, sheet_height, QImage.Format_ARGB32)
-    if sheet.isNull():
-        raise OpError("Not enough memory for the sheet.")
-    sheet.fill(QColor(0, 0, 0, 0))
-    painter = QPainter(sheet)
-    painter.setCompositionMode(QPainter.CompositionMode_Source)
-    frames = []
-    current = doc.currentTime()
-    try:
-        for index in range(count):
-            if names is not None:
-                node = nodes[index]
-                imaging.require_pixel_ops(node)
-                image = _image(
-                    bytes(node.projectionPixelData(0, 0, width, height)), width, height
-                )
-                name = names[index]
-            else:
-                doc.setCurrentTime(first + index)
-                _settle(doc)
-                image = doc.projection(0, 0, width, height)
-                name = "frame%04d" % (first + index)
-            x = (index % columns) * (width + padding)
-            y = (index // columns) * (height + padding)
-            painter.drawImage(x, y, image)
-            frames.append({"name": name, "x": x, "y": y, "w": width, "h": height})
-    finally:
-        painter.end()
-        if names is None:
-            doc.setCurrentTime(current)
-            _settle(doc)
-
-    if not sheet.save(target, "PNG"):
-        raise OpError("Could not write {0}".format(target))
-    info = {
-        "image": os.path.basename(target),
-        "size": {"w": sheet_width, "h": sheet_height},
-        "columns": columns,
-        "rows": rows,
-        "padding": padding,
-        "frames": frames,
-    }
-    with open(data_path, "w", encoding="utf-8") as handle:
-        json.dump(info, handle, indent=2)
-    return {
-        "path": target,
-        "json": data_path,
-        "frames": count,
-        "columns": columns,
-        "rows": rows,
-        "width": sheet_width,
-        "height": sheet_height,
-    }
-
-
 # --------------------------------------------------------------------------
 # symmetry
 # --------------------------------------------------------------------------
@@ -348,47 +236,6 @@ def op_paint_symmetry(params):
 # --------------------------------------------------------------------------
 # seamless textures
 # --------------------------------------------------------------------------
-
-
-@op("tile_preview", timeout=180.0)
-def op_tile_preview(params):
-    doc = resolve_document(params.get("document"))
-    width, height = doc.width(), doc.height()
-    _check_area(width, height)
-    max_size = _as_int(_arg(params, "max_size", 1024), "max_size")
-    if not 48 <= max_size <= 4096:
-        raise OpError("max_size must be 48-4096")
-    _settle(doc)
-    ref = params.get("layer")
-    if ref in (None, "", "merged"):
-        source = "merged"
-        tile = doc.projection(0, 0, width, height)
-    else:
-        node = resolve_node(doc, ref)
-        imaging.require_pixel_ops(node)
-        source = node.name()
-        tile = _image(
-            bytes(node.projectionPixelData(0, 0, width, height)), width, height
-        )
-    # Shrink the tile before repeating it, so nine copies never exceed max_size.
-    factor = min(1.0, max_size / (3.0 * max(width, height)))
-    w, h = max(1, int(width * factor)), max(1, int(height * factor))
-    if factor < 1:
-        tile = tile.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-    out = QImage(w * 3, h * 3, QImage.Format_ARGB32)
-    out.fill(QColor(0, 0, 0, 0))
-    painter = QPainter(out)
-    for row in range(3):
-        for column in range(3):
-            painter.drawImage(column * w, row * h, tile)
-    painter.end()
-    return {
-        "source": source,
-        "tile": {"width": w, "height": h},
-        "width": w * 3,
-        "height": h * 3,
-        "png_base64": imaging.qimage_to_png_b64(out),
-    }
 
 
 @op("offset_wrap", timeout=180.0, mutates=True)

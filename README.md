@@ -4,7 +4,7 @@
 
 An MCP server that lets an AI agent drive [Krita](https://krita.org): create
 documents, build layer stacks, paint shapes and text, **add and edit vector
-diagrams**, run filters, export files — and *look at the canvas it just made*.
+shapes**, run filters, export files — and *look at the canvas it just made*.
 
 > This is a fork of [SanSaSane/krita-mcp](https://github.com/SanSaSane/krita-mcp),
 > tailored for coding agents such as omp, Codex and Claude Code. See
@@ -22,21 +22,23 @@ libraries — just tool calls.
 
 ## What this fork changes
 
+**Krita itself, as raw tools**
+
+- No ready-made recipes. Every action is one Krita utensil; the agent decides
+  how to combine them.
+- `api` calls any Krita scripting method on any Krita object.
+- `run_python` runs any script inside Krita.
+
 **Agent workflow**
 
 - `start_krita` starts Krita and waits for the bridge, so an agent needs no
   manual step.
 - `render` turns an `.svg` or `.kra` into PNG, `.kra` and other formats, with
   Krita open or closed.
-- `add_svg`, `list_shapes`, `edit_text` and `remove_shapes` keep diagrams as
+- `add_svg`, `list_shapes`, `edit_text` and `remove_shapes` keep drawings as
   editable vector shapes.
 - `add_svg` and `render` make `<use>`, `<symbol>` and inherited fonts survive
   Krita's SVG importer.
-
-**Ready-made jobs** (see [Tools](#tools)): comics and manga, print and
-publishing, floor plans and trade take-offs, charts, maths figures and
-worksheets, storyboards, timelines and covers, planners, ad sets, memes and
-video clips.
 
 **Safety**
 
@@ -107,7 +109,7 @@ python mcp_server.py --selftest
 ```
 
 ```
-health: Krita 5.3.5, plugin 1.2.0, 60 operations
+health: Krita 5.3.5, plugin 3.0.0, 71 operations
   [ok] krita_instance         5.3.3
   [ok] create_document        64x48
   [ok] pixel_channel_order    read back r=255 g=0 b=0 on a little-endian host
@@ -168,68 +170,100 @@ Restart the client. If Krita is closed, the agent calls `start_krita`; only
 
 ## Tools
 
-15 tools, 107 actions. Call a tool with the action and that action's arguments:
+11 tools: 9 groups holding 62 actions, plus `api` and `run_python`. Call a group
+with the action and that action's arguments:
 
 ```json
-{"action": "add_qr_code", "args": {"document": "Poster", "text": "https://krita.org"}}
+{"action": "create_layer", "args": {"document": "Poster", "name": "Sky"}}
 ```
 
-Each tool's description lists its actions with their arguments. For the full
-schema of one action, call `{"action": "help", "args": {"action": "add_qr_code"}}`.
-A wrong call answers with that schema. `run_python` is on its own, so a client
-can ask approval for it separately; it takes `{"code": ...}` directly.
+Each group's description lists its actions with their arguments. For the full
+schema of one action, call `{"action": "help", "args": {"action": "create_layer"}}`.
+A wrong call answers with that schema.
 
 | Tool | For | Actions |
 | --- | --- | --- |
 | `app` | Krita itself | `status`, `start_krita`, `self_test`, `list_actions`, `trigger_action`, `inspect_dialog`, `answer_dialog`, `list_capabilities`, `list_brush_presets`, `list_fonts` |
-| `document` | Files, canvas, restore points | `create_document`, `open_document`, `save_document`, `close_document`, `transform_image`, `set_guides`, `checkpoint`, `list_checkpoints`, `restore_checkpoint` |
-| `inspect` | Look and check | `inspect_document`, `get_image`, `get_pixel`, `compare_images`, `tile_preview`, `layout_check`, `check_contrast`, `check_palette` |
+| `document` | Files, canvas, guides, restore points | `create_document`, `open_document`, `save_document`, `close_document`, `transform_image`, `set_guides`, `checkpoint`, `list_checkpoints`, `restore_checkpoint` |
+| `inspect` | Look and check | `inspect_document`, `get_image`, `get_pixel`, `compare_images` |
 | `layer` | Layers, styles, filters | `create_layer`, `set_layer`, `delete_layer`, `duplicate_layer`, `move_layer`, `merge_layer_down`, `set_layer_style`, `apply_filter`, `add_adjustment`, `set_adjustment` |
-| `paint` | Pixels | `draw`, `paint_stroke`, `paint_symmetry`, `fill_gradient`, `place_image`, `offset_wrap` |
-| `select_transform` | Selections, warping, redaction | `set_selection`, `select_shape`, `transform_layer`, `perspective_layer`, `warp_layer`, `redact` |
+| `paint` | Pixels | `draw`, `paint_stroke`, `paint_symmetry`, `fill_gradient`, `flat_fill`, `place_image`, `offset_wrap` |
+| `select_transform` | Selections and warping | `set_selection`, `select_shape`, `transform_layer`, `perspective_layer`, `warp_layer` |
 | `vector` | Editable shapes and text | `add_svg`, `add_text`, `list_shapes`, `edit_text`, `transform_shapes`, `style_shapes`, `align_shapes`, `remove_shapes` |
-| `diagram` | Diagrams and annotation | `build_diagram`, `place_icon`, `list_icons`, `connect_shapes`, `update_connectors`, `annotate`, `label_diagram` |
-| `building` | Floor plans and trades | `floor_plan`, `add_dimension`, `title_block`, `scale_bar`, `place_symbols`, `draw_run`, `takeoff` |
-| `chart` | Data and maths | `plot_chart`, `plot_function`, `math_figure`, `add_table`, `add_qr_code` |
-| `page` | Ready-made pages | `storyboard_sheet`, `timeline`, `calendar_page`, `kanban_board`, `book_cover`, `contact_sheet`, `ad_set` |
-| `comic` | Manga and comics | `manga_template`, `panel_layout`, `speech_balloon`, `effect_lines`, `screentone`, `flat_fill` |
-| `media` | Video, looks, memes | `render_clip`, `import_animation`, `set_frame`, `apply_look`, `add_glow`, `make_meme` |
-| `export` | Write and convert files | `export_document`, `export_pdf`, `export_svg`, `export_cmyk`, `export_slices`, `export_sprite_sheet`, `export_frames`, `export_slides`, `export_book`, `export_variants`, `colorways`, `render` |
+| `animation` | Keyframes | `import_animation`, `set_frame` |
+| `export` | Write and convert files | `export_document`, `export_pdf`, `export_svg`, `export_cmyk`, `export_slices`, `export_frames`, `render` |
+| `api` | Any Krita scripting method | see below |
+| `run_python` | Any script inside Krita; takes `{"code": ...}` | — |
 
-**Upgrading from 1.x:** every old tool is now an action with the same name and
-arguments. Change `add_table {…}` to `chart {"action": "add_table", "args": {…}}`.
+`run_python` is on its own, so a client can ask approval for it separately.
 
-Also new in 2.0, to check when upgrading:
+### `api`: every Krita method
 
-- Refused instead of silently accepted: relative file paths, deleting a locked
-  layer, unknown blending modes and filter values, a chart, table, balloon or
-  panel area mostly off the canvas, overlapping floor-plan openings, and QR
-  colours too light to scan.
-- CSV numbers: `1,234` still means 1234, but `1,5` is no longer read as 15.
-  Files that separate with `;` are now read, decimal commas included.
-- `takeoff` warns when its scale differs from the one the drawing was made at.
-- `label_diagram` hides the blank worksheet's labels when it draws the answer
-  key, and the other way round.
-- `make_meme` run again replaces its earlier text and caption bar.
-- `takeoff` lists each pipe or cable size on its own line. A rate for the
-  service still covers every size.
-- `math_figure` with `axes: false` and no ranges fits the figure to its box.
-- `export_slides` does not print the plain `Background` layer as a slide.
-- New: `set_frame`, `inherit_alpha` and `alpha_locked` on layers, `nearest` for `export_slices`,
-  `font_size` and `text_color` for charts.
+`api` reads the method list from the running Krita, so it covers what that Krita
+exposes.
+
+It discloses that list level by level, so an agent loads only what it needs:
+
+| Call | Returns |
+| --- | --- |
+| `{}` | targets and class names |
+| `{"target": "node"}` | that class's own method names, and what it inherits |
+| `{"help": "gradient"}` | signatures of matching methods in every class |
+| `{"target": "node", "help": "opacity"}` | signatures of matching methods, inherited ones included |
+
+`help` never calls anything. Then call the method:
+
+```json
+{"target": "node:Sky", "method": "setOpacity", "params": [128]}
+{"target": "krita", "method": "filter", "params": ["invert"]}
+{"target": "$1", "method": "apply", "params": ["Sky", 0, 0, 100, 100]}
+```
+
+- Targets: `krita`, `window`, `view`, `canvas`, `document`, `node`,
+  `node:<layer>`, `selection`, a class name, or a `$` handle. `new` on a class
+  builds a `Selection`, `InfoObject`, `ManagedColor` or `Filter`.
+- Objects come back as `$1`, `$2`… handles. Use one as a target or an argument.
+  Closing a document drops all handles.
+- Arguments are positional JSON: colours `"#rrggbb"`, points `[x,y]`, rects
+  `[x,y,w,h]`, paths `[[x,y],...,"Z"]`, layers and resources by name, bytes as
+  `{"base64": ...}`.
+- `api` calls Krita as it is. It adds two guards: `Document.close` and
+  `Window.close` are blocked, and `saveAs`, `exportImage` and `Node.save` need
+  `"overwrite": true` to replace a file. `save` still writes over the opened
+  file.
+
+**Upgrading from 2.x:** the recipe actions are gone, with the `diagram`,
+`building`, `chart`, `page`, `comic` and `media` tools. Build the same results
+from the actions above and `api`, or stay on the 2.0 release.
+
+- Removed: `build_diagram`, `place_icon`, `list_icons`, `connect_shapes`,
+  `update_connectors`, `annotate`, `label_diagram`, `redact`, `layout_check`,
+  `check_contrast`, `check_palette`, `tile_preview`, `floor_plan`,
+  `add_dimension`, `title_block`, `scale_bar`, `place_symbols`, `draw_run`,
+  `takeoff`, `plot_chart`, `plot_function`, `math_figure`, `add_table`,
+  `add_qr_code`, `storyboard_sheet`, `timeline`, `calendar_page`,
+  `kanban_board`, `book_cover`, `contact_sheet`, `ad_set`, `manga_template`,
+  `panel_layout`, `speech_balloon`, `effect_lines`, `screentone`, `render_clip`,
+  `apply_look`, `add_glow`, `make_meme`, `export_sprite_sheet`,
+  `export_slides`, `export_book`, `export_variants`, `colorways`.
+- Moved: `flat_fill` is in `paint`; `import_animation` and `set_frame` are in
+  `animation`.
+- Connectors drawn by 2.x stay as ordinary shapes. They no longer follow the
+  shapes they joined.
+
+**Upgrading from 1.x:** every kept tool is now an action with the same name and
+arguments. Relative file paths, deleting a locked layer and unknown blending
+modes or filter values are refused.
 
 ### Things the actions do not do
 
-- `render_clip` needs `ffmpeg`.
+- Video: `export_frames`, then run `ffmpeg` yourself.
 - Liquify and adding single animation frames are not supported.
 - While a Krita dialog is open, only `status`, `list_actions`, `inspect_dialog`
   and `answer_dialog` run. Native Windows file pickers cannot be driven.
 - `paint_stroke` below 100% opacity and `perspective_layer` write pixels
   directly, so Krita cannot undo them: `checkpoint` first. Warp masks do not move
   with their layer.
-
-Put your own SVG icons for `place_icon` in `~/Pictures/krita-icons` (or set
-`KRITA_MCP_ICONS`).
 
 ### Addressing layers
 
@@ -238,7 +272,7 @@ Layers are reported in docker order, top first. Reference one by name
 `"uuid:…"`. Omit it for the active layer. Listings return all of these, so
 there's always an unambiguous way to name a layer.
 
-### Vector diagrams
+### Vector shapes
 
 `add_svg` maps one SVG pixel to one canvas pixel at any document resolution. An
 unknown layer name creates that vector layer. A `<g>` arrives as one shape, so
@@ -339,11 +373,12 @@ entry with no matching completion names the operation that killed it.
 ```bash
 python check.py                    # release gate: all tests in a fresh Krita
 python mcp_server.py --selftest    # quick health check inside Krita
-python test_mcp.py                 # full suite, 93 checks, needs Krita
+python test_mcp.py                 # full suite, 94 checks, needs Krita
 python test_mcp.py -v              # ...printing every tool result
 python test_fork.py                # SVG, token file and request handling
 python test_schema.py              # tool argument schemas, no Krita needed
-python test_diagram.py             # diagram tools, needs Krita
+python test_api.py                 # the api tool, needs Krita
+python test_diagram.py             # shapes, checkpoints, dialogs, needs Krita
 python test_art.py                 # art tools, needs Krita
 python test_<area>.py              # one tool family, needs Krita
 python example_poster.py           # paint the example poster
@@ -397,22 +432,12 @@ pykrita/
     httpserver.py          loopback HTTP, auth, discovery file, tracing
     mainthread.py          worker thread -> GUI thread hand-off
     ops.py                 the operations
-    ops_diagram.py         diagram, animation and dialog operations
+    ops_api.py             any Krita scripting method
+    ops_diagram.py         shape edits, checkpoints, frames and dialogs
     ops_art.py             brush, transform, filter and print operations
-    ops_layout.py          diagram layout, redaction and annotation
     ops_publish.py         slices, PDF, SVG, text and guides
-    ops_paint.py           gradients, sprite sheets, symmetry and tiling
-    ops_manga.py           panels, balloons, tones and books
-    ops_studio.py          flats, contact sheets, variants and palettes
-    ops_plan.py            floor plans and dimensions
-    ops_trade.py           plan symbols, runs and take-off
-    ops_edu.py             charts, function plots, tables and labels
-    ops_math.py            maths figures and QR codes
-    ops_story.py           storyboards, timelines and covers
-    ops_biz.py             calendars, boards and ad sets
-    ops_look.py            grades, glow and memes
-    ops_motion.py          slides and video frames
-    icons/                 built-in SVG icons for place_icon
+    ops_paint.py           gradients, symmetry, offset and image comparison
+    ops_studio.py          flat colouring
     imaging.py             QImage <-> Krita pixels, colour parsing
 ```
 

@@ -8,7 +8,8 @@ import json
 
 GROUPS = {
     "app": (
-        "Krita itself: state, start-up, menus, dialogs and installed resources.",
+        "Krita itself: state, start-up, menu commands, dialogs and installed "
+        "resources.",
         "status start_krita self_test list_actions trigger_action inspect_dialog "
         "answer_dialog list_capabilities list_brush_presets list_fonts",
     ),
@@ -19,10 +20,8 @@ GROUPS = {
         "restore_checkpoint",
     ),
     "inspect": (
-        "Look at and check the work: layer tree, rendered image, pixels, "
-        "layout, colours.",
-        "inspect_document get_image get_pixel compare_images tile_preview "
-        "layout_check check_contrast check_palette",
+        "Look at the work: layer tree, rendered image, pixels, differences.",
+        "inspect_document get_image get_pixel compare_images",
     ),
     "layer": (
         "Layer stack, layer styles, filters and editable adjustments.",
@@ -31,57 +30,34 @@ GROUPS = {
         "set_adjustment",
     ),
     "paint": (
-        "Put pixels on paint layers: shapes, text, brushes, gradients, images.",
-        "draw paint_stroke paint_symmetry fill_gradient place_image offset_wrap",
+        "Put pixels on paint layers: shapes, text, brushes, gradients, fills, "
+        "images.",
+        "draw paint_stroke paint_symmetry fill_gradient flat_fill place_image "
+        "offset_wrap",
     ),
     "select_transform": (
-        "Selections, moving and warping paint layers, redaction.",
-        "set_selection select_shape transform_layer "
-        "perspective_layer warp_layer redact",
+        "Selections, moving and warping paint layers.",
+        "set_selection select_shape transform_layer perspective_layer "
+        "warp_layer",
     ),
     "vector": (
         "Editable vector shapes and text: add, find, restyle, align, remove.",
         "add_svg add_text list_shapes edit_text transform_shapes style_shapes "
         "align_shapes remove_shapes",
     ),
-    "diagram": (
-        "Flow and network diagrams, icons, connectors, annotations, labels.",
-        "build_diagram place_icon list_icons connect_shapes "
-        "update_connectors annotate label_diagram",
-    ),
-    "building": (
-        "Floor plans, dimensions, trade symbols, pipe and cable runs, "
-        "quantity take-off.",
-        "floor_plan add_dimension title_block scale_bar place_symbols draw_run takeoff",
-    ),
-    "chart": (
-        "Charts, function plots, geometry figures, tables, QR codes.",
-        "plot_chart plot_function math_figure add_table add_qr_code",
-    ),
-    "page": (
-        "Ready-made pages: storyboard, timeline, calendar, kanban, book cover, "
-        "mood board, ad set.",
-        "storyboard_sheet timeline calendar_page kanban_board book_cover "
-        "contact_sheet ad_set",
-    ),
-    "comic": (
-        "Manga and comics: page template, panels, balloons, effects, tones, flats.",
-        "manga_template panel_layout speech_balloon effect_lines screentone flat_fill",
-    ),
-    "media": (
-        "Video clips, animation frames, colour looks, glow and memes.",
-        "render_clip import_animation set_frame apply_look add_glow make_meme",
+    "animation": (
+        "Animation frames and video clips.",
+        "import_animation set_frame",
     ),
     "export": (
-        "Write files: images, PDF, SVG, CMYK, slices, sprites, frames, "
-        "slides, books, variants; or convert .svg/.kra files.",
+        "Write files: images, PDF, SVG, CMYK, slices, frames; or convert "
+        ".svg/.kra files.",
         "export_document export_pdf export_svg export_cmyk export_slices "
-        "export_sprite_sheet export_frames export_slides export_book "
-        "export_variants colorways render",
+        "export_frames render",
     ),
 }
-# Alone, so a client can ask approval for it apart from everything else.
-SOLO = "run_python"
+# Flat tools: their arguments are the tool's own, with no `action`.
+SOLO = ("api", "run_python")
 
 GROUPS = {
     name: (summary, actions.split()) for name, (summary, actions) in GROUPS.items()
@@ -164,8 +140,9 @@ def public_tools(specs):
                 },
             }
         )
-    solo = specs[SOLO]
-    tools.append({key: solo[key] for key in ("name", "description", "inputSchema")})
+    for name in SOLO:
+        tools.append({key: specs[name][key]
+                      for key in ("name", "description", "inputSchema")})
     return tools
 
 
@@ -174,8 +151,8 @@ def route(tool, arguments, specs):
 
     Raises ValueError when the call does not name a tool and one of its actions.
     """
-    if tool == SOLO:
-        return SOLO, arguments, None
+    if tool in SOLO:
+        return tool, arguments, None
     if tool not in GROUPS:
         owner = OWNER.get(tool)
         raise ValueError(
@@ -184,7 +161,7 @@ def route(tool, arguments, specs):
                 'It is an action: call tool {0!r} with {{"action": {1!r}, '
                 '"args": {{...}}}}.'.format(owner, tool)
                 if owner
-                else "Available: " + ", ".join([*GROUPS, SOLO]),
+                else "Available: " + ", ".join([*GROUPS, *SOLO]),
             )
         )
     actions = GROUPS[tool][1]

@@ -33,7 +33,6 @@ from .compat import (
     QLinearGradient,
     QLineF,
     QPainter,
-    QPainterPath,
     QPen,
     QPointF,
     QPolygonF,
@@ -47,7 +46,7 @@ from .compat import (
 from . import imaging
 from .imaging import ImagingError, parse_color
 
-PLUGIN_VERSION = "2.0.0"
+PLUGIN_VERSION = "3.0.0"
 
 OPS = {}
 
@@ -158,42 +157,6 @@ def _check_setting(name, key, old, value):
     if numeric and not _NUMERIC.match(value):
         raise OpError("Filter {0!r} parameter {1!r} takes numbers, got {2!r}."
                       .format(name, key, value))
-
-
-# Characters that must not start a wrapped line (Japanese and Chinese kinsoku).
-NO_START = frozenset("、。，．！？!?,.)」』）】〕ーっゃゅょぁぃぅぇぉッャュョァィゥェォ…々・：；")
-
-
-def _add_to_vector(doc, name, svg):
-    """Add SVG to the top-level vector layer `name`, making it if missing.
-    Returns (node, new shapes), or (None, []) when Krita parsed nothing."""
-    root = doc.rootNode()
-    node = next((n for n in root.childNodes()
-                 if n.name() == name and n.type() == "vectorlayer"
-                 and n.visible() and not n.locked()), None)
-    made = node is None
-    if made:
-        node = doc.createVectorLayer(name)
-        root.addChildNode(node, None)
-    top = max([s.zIndex() for s in node.shapes()], default=-1)
-    added = sorted(node.addShapesFromSvg(svg), key=lambda s: s.zIndex())
-    if not added:
-        if made:
-            node.remove()
-        return None, []
-    for offset, shape in enumerate(added, start=1):
-        shape.setZIndex(top + offset)
-        shape.update()
-    return node, added
-
-
-def _hide_layers(doc, name):
-    """Hide earlier top-level layers called `name`; returns their names."""
-    old = [n for n in doc.rootNode().childNodes()
-           if n.name() == name and n.visible()]
-    for node in old:
-        node.setVisible(False)
-    return [n.name() for n in old]
 
 
 def _guard_overwrite(target, params, own=None):
@@ -834,6 +797,10 @@ def op_export_document(params):
     return result
 
 
+# Objects `api` has handed out, by "$N" token.
+HANDLES = {}
+
+
 @op("close_document", timeout=60.0, mutates=True)
 def op_close_document(params):
     doc = resolve_document(params.get("document"))
@@ -855,6 +822,7 @@ def op_close_document(params):
                 .format(summary["name"]), kind="unsaved_changes")
 
     _trace("close: about to close {0!r}".format(summary["name"]))
+    HANDLES.clear()  # no wrapper may outlive its document
     doc.setBatchmode(True)
     # Document.close() closes the document's views, and a view whose document
     # is still dirty puts up a modal "save changes?" prompt. That dialog runs
@@ -1327,15 +1295,6 @@ def _shapes(node):
     """Bottom first, which is also the order of the `index` we report."""
     members = node.shapes() if hasattr(node, "shapes") else node.children()
     return sorted(members, key=lambda shape: shape.zIndex())
-
-
-def _check_on_canvas(doc, x, y, w, h, name):
-    """Refuse a box that is mostly off the canvas; full bleed is fine."""
-    wide = min(x + w, doc.width()) - max(x, 0)
-    high = min(y + h, doc.height()) - max(y, 0)
-    if max(wide, 0) * max(high, 0) < min(w * h, doc.width() * doc.height()) / 2:
-        raise OpError("{0} is mostly off the {1}x{2} canvas".format(
-            name, doc.width(), doc.height()))
 
 
 def _layer_to_write(doc, ref):
@@ -2447,9 +2406,9 @@ def op_timeout(name, default=30.0):
 
 # Extension operations register themselves on import.
 import importlib  # noqa: E402
-import sys  # noqa: E402
 
-_EXTENSIONS = ("ops_art", "ops_biz", "ops_diagram", "ops_layout", "ops_publish", "ops_paint", "ops_manga", "ops_studio", "ops_plan", "ops_edu", "ops_story", "ops_look", "ops_motion", "ops_trade", "ops_math")
+_EXTENSIONS = ("ops_art", "ops_diagram", "ops_publish",
+               "ops_paint", "ops_studio", "ops_api")
 # Drop every cached module before importing any, so reloading ops re-registers
 # the operations and no module picks up a stale sibling.
 for _name in _EXTENSIONS:

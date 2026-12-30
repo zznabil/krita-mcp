@@ -784,35 +784,3 @@ def op_set_guides(params):
         }
     )
     return out
-
-
-def _luminance(r, g, b):
-    def linear(c):
-        c /= 255.0
-        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
-
-    return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
-
-
-@op("check_contrast", timeout=10.0)
-def op_check_contrast(params):
-    fg = parse_color(_req(params, "foreground"))
-    bg = parse_color(_req(params, "background"))
-    if bg.alpha() != 255:
-        raise OpError("background must be opaque")
-    a = fg.alphaF()
-    mixed = [
-        f * a + b * (1 - a)
-        for f, b in zip(
-            (fg.red(), fg.green(), fg.blue()), (bg.red(), bg.green(), bg.blue())
-        )
-    ]
-    first = _luminance(*mixed)
-    second = _luminance(bg.red(), bg.green(), bg.blue())
-    ratio = (max(first, second) + 0.05) / (min(first, second) + 0.05)
-    return {
-        "ratio": math.floor(ratio * 100) / 100,
-        "normal_text": {"AA": ratio >= 4.5, "AAA": ratio >= 7},
-        "large_text": {"AA": ratio >= 3, "AAA": ratio >= 4.5},
-        "graphics": {"AA": ratio >= 3},
-    }

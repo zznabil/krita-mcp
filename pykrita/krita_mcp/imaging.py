@@ -11,8 +11,6 @@ import sys
 
 from .compat import QBuffer, QByteArray, QRect, QtCompat as Qt, QColor, QImage
 
-RGBA8 = ("RGBA", "U8")
-
 
 class ImagingError(Exception):
     pass
