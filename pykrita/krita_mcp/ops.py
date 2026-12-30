@@ -23,6 +23,7 @@ import xml.etree.ElementTree as ET
 from contextlib import redirect_stderr, redirect_stdout
 
 from .compat import (
+    QTimer,
     QBrush,
     QColor,
     QFont,
@@ -45,7 +46,7 @@ from .compat import (
 from . import imaging
 from .imaging import ImagingError, parse_color
 
-PLUGIN_VERSION = "1.1.1"
+PLUGIN_VERSION = "1.2.0"
 
 OPS = {}
 
@@ -2032,29 +2033,70 @@ def op_set_selection(params):
 # escape hatches
 # --------------------------------------------------------------------------
 
+def _when_idle(slot, prepare=None):
+    """Start a Qt method from the event loop once no operation is in progress.
+
+    Two traps with anything that may open a modal dialog. Starting it inside an
+    operation that is pumping events (closing a document does) nests the dialog
+    there and the bridge stops answering. Calling it from Python keeps the
+    interpreter lock for as long as the dialog is up, which silences the
+    server threads. So `slot` must be a bound Qt method, handed to Qt to run.
+    """
+    def run():
+        if _batch_depth:
+            QTimer.singleShot(50, run)
+            return
+        if prepare:
+            prepare()
+        QTimer.singleShot(0, slot)
+
+    QTimer.singleShot(0, run)
+
+
+def _close_if_forgotten(seconds):
+    """A window nobody answers would hold Krita up, so close it after a while."""
+    from .compat import QtWidgets
+
+    window = QtWidgets.QApplication.activeModalWidget()
+    if window is None:
+        return
+
+    def close():
+        try:
+            if window.isVisible():
+                window.close()
+        except RuntimeError:  # Krita already destroyed it
+            pass
+
+    QTimer.singleShot(int(seconds * 1000), close)
+
+
 @op("trigger_action", timeout=60.0, mutates=True)
 def op_trigger_action(params):
     name = str(_req(params, "name"))
+    if name == "file_quit":
+        raise OpError("Refusing to quit Krita.")
     action = _krita().action(name)
     if action is None:
         raise OpError(
-            "Krita has no action named {0!r}. Action names are the internal "
-            "ids from Settings > Configure Krita > Keyboard Shortcuts, for "
-            "example edit_undo, edit_redo, deselect, select_all."
+            "Krita has no action named {0!r}. See list_actions, for example "
+            "edit_undo, edit_redo, deselect, select_all."
             .format(name), kind="not_found")
+    seconds = _as_float(_arg(params, "close_after", 60), "close_after")
     # Krita keeps many action enabled-states tied to canvas focus, so they read
     # as disabled whenever its window is in the background. QAction::trigger()
     # emits regardless of that flag, so refusing here would reject calls that
     # actually work -- report the flag instead of gating on it.
     was_enabled = bool(action.isEnabled())
-    if not was_enabled:
-        action.setEnabled(True)
-        try:
-            action.trigger()
-        finally:
-            action.setEnabled(False)
-    else:
-        action.trigger()
+
+    def prepare():
+        QTimer.singleShot(1000, lambda: _close_if_forgotten(seconds))
+        if not was_enabled:
+            action.setEnabled(True)
+            QTimer.singleShot(200, lambda: action.setEnabled(False))
+
+    # Queued, so an action that opens a window does not hold this reply.
+    _when_idle(action.trigger, prepare)
     result = {"triggered": name, "was_enabled": was_enabled}
     if not was_enabled:
         result["note"] = ("Krita had this action marked disabled, usually "
@@ -2211,6 +2253,9 @@ _batch_depth = 0
 _batch_saved = False
 
 
+_DIALOG_SAFE = ("status", "inspect_dialog", "answer_dialog", "list_actions")
+
+
 def dispatch(name, params):
     """Look up and run an operation. Called on the GUI thread."""
     handler = OPS.get(name)
@@ -2222,6 +2267,14 @@ def dispatch(name, params):
         params = {}
     if not isinstance(params, dict):
         raise OpError("params must be a JSON object")
+
+    # Waiting on an image while a dialog holds it can deadlock Krita for good.
+    if name not in _DIALOG_SAFE:
+        from .compat import QtWidgets
+        if QtWidgets.QApplication.activeModalWidget() is not None:
+            raise OpError(
+                "A Krita dialog is open. Use inspect_dialog and answer_dialog, "
+                "or close it, first.", kind="dialog_open")
 
     krita = _krita()
     # Batch mode stops scripted actions opening modal dialogs, which would
@@ -2249,3 +2302,13 @@ def dispatch(name, params):
 def op_timeout(name, default=30.0):
     handler = OPS.get(name)
     return getattr(handler, "op_timeout", default) if handler else default
+
+
+# Extension operations register themselves on import.
+import importlib  # noqa: E402
+import sys  # noqa: E402
+
+for _name in ("ops_art", "ops_diagram"):
+    # Drop the cached module so reloading ops re-registers its operations.
+    sys.modules.pop("%s.%s" % (__package__, _name), None)
+    importlib.import_module("." + _name, __package__)

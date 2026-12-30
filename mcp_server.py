@@ -23,9 +23,11 @@ import threading
 import time
 
 import svgprep
+import tools_art
+import tools_diagram
 
 SERVER_NAME = "krita"
-SERVER_VERSION = "1.1.1"
+SERVER_VERSION = "1.2.0"
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 PREFERRED_PROTOCOL = "2025-06-18"
@@ -834,8 +836,10 @@ TOOLS = [
     tool("trigger_action",
          "Fire a Krita menu action by its internal id -- the escape hatch for "
          "anything with no dedicated tool. Useful ids: edit_undo, edit_redo, "
-         "deselect, select_all, invert_selection.",
-         {"name": {"type": "string"}},
+         "deselect, select_all, invert_selection. Returns at once; if the "
+         "action opens a window, use inspect_dialog. An unanswered window is "
+         "closed after close_after seconds (default 60).",
+         {"name": {"type": "string"}, "close_after": {"type": "number"}},
          required=["name"]),
 
     tool("run_python",
@@ -852,6 +856,9 @@ TOOLS = [
          "first if something looks wrong.",
          {}),
 ]
+
+for _extension in (tools_diagram, tools_art):
+    TOOLS += _extension.build(tool, DOCUMENT_PROP, LAYER_PROP)
 
 TOOLS_BY_NAME = {t["name"]: t for t in TOOLS}
 

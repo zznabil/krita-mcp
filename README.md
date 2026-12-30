@@ -102,7 +102,7 @@ python mcp_server.py --selftest
 ```
 
 ```
-health: Krita 5.3.5, plugin 1.1.1, 36 operations
+health: Krita 5.3.5, plugin 1.2.0, 60 operations
   [ok] krita_instance         5.3.3
   [ok] create_document        64x48
   [ok] pixel_channel_order    read back r=255 g=0 b=0 on a little-endian host
@@ -185,7 +185,7 @@ Restart the client. If Krita is closed, the agent calls `start_krita`; only
 | `apply_filter` | Any Krita filter, whole layer or a region |
 | `set_selection` | rect / all / none / invert / grow / shrink / feather |
 | `list_capabilities` | Filter names and parameters, blending mode ids |
-| `trigger_action` | Fire a Krita menu action by id (`edit_undo`, …) |
+| `trigger_action` | Fire a Krita menu action by id (`edit_undo`, …); returns at once |
 | `run_python` | Arbitrary Python inside Krita, full libkis access |
 | `self_test` | End-to-end health check |
 
@@ -200,6 +200,40 @@ accept `#rrggbb`, `#rrggbbaa`, SVG names, or `[r,g,b,a]`.
 Geometry uses `w`/`h`; outline thickness is `stroke_width`, kept separate so
 the two can't be confused. Only the union of affected pixels is read, painted
 and written back, so a small shape on a huge canvas stays cheap.
+
+### Diagram helpers
+
+| Tool | What it does |
+| --- | --- |
+| `checkpoint` / `list_checkpoints` / `restore_checkpoint` | Save a restore point and go back to it; the file on disk is untouched until you save |
+| `layout_check` | Report overlapping text, text across box edges, lines through text and off-canvas shapes |
+| `transform_shapes` / `style_shapes` | Move, resize, rotate and restyle vector shapes without redrawing them |
+| `connect_shapes` / `update_connectors` | Straight or elbow connectors that follow the shapes they join |
+| `list_icons` / `place_icon` | Place built-in or your own SVG icons with a label |
+| `import_animation` / `export_frames` | Make an animated layer from images; export frames as PNG |
+| `list_actions` / `inspect_dialog` / `answer_dialog` | Find menu actions and drive the window they open |
+
+Put your own SVG icons in `~/Pictures/krita-icons` (or set `KRITA_MCP_ICONS`).
+While a Krita dialog is open, only `status`, `list_actions`, `inspect_dialog`
+and `answer_dialog` run. Native Windows file pickers cannot be driven. Adding
+single keyframes to an existing layer is not supported.
+
+### Art and print
+
+| Tool | What it does |
+| --- | --- |
+| `list_brush_presets` / `paint_stroke` | Paint a line or curve with a real brush preset, colour, size, opacity and per-point pressure |
+| `place_image` | Put an image file on a new layer, with optional scaling |
+| `transform_layer` / `perspective_layer` | Scale, shear, rotate and move a layer; warp it onto four corners |
+| `select_shape` | Ellipse, polygon or colour-range selections, with tolerance, feather and invert |
+| `add_adjustment` / `set_adjustment` | Editable filter layers and filter masks you can change later |
+| `set_layer_style` | Add or clear a drop shadow and outline |
+| `export_cmyk` | Export a flattened CMYK copy for print; the open document stays RGB |
+
+Pressure works by chaining short strokes, so whether it changes width or opacity
+depends on the preset. A stroke below 100% opacity and `perspective_layer`
+write pixels directly, so Krita cannot undo them: run `checkpoint` first.
+Warp and liquify are not supported.
 
 ### Addressing layers
 
@@ -312,6 +346,8 @@ python test_mcp.py                 # full suite, 93 checks, needs Krita
 python test_mcp.py -v              # ...printing every tool result
 python test_fork.py                # SVG, token file and request handling
 python test_schema.py              # tool argument schemas, no Krita needed
+python test_diagram.py             # diagram tools, needs Krita
+python test_art.py                 # art tools, needs Krita
 python example_poster.py           # paint the example poster
 python example_banner.py           # paint this README's banner
 ```
@@ -345,6 +381,10 @@ objects already exist.
 ```
 mcp_server.py              MCP server (stdlib only) + CLI
 svgprep.py                 SVG rewrites Krita needs
+tools_diagram.py           diagram tool definitions
+tools_art.py               art tool definitions
+test_diagram.py            live tests for the diagram tools
+test_art.py                live tests for the art tools
 test_fork.py               offline tests for this fork's changes
 install.ps1 / install.sh   install and enable the plugin
 dev_reload.ps1             hot-reload during development
@@ -360,6 +400,9 @@ pykrita/
     httpserver.py          loopback HTTP, auth, discovery file, tracing
     mainthread.py          worker thread -> GUI thread hand-off
     ops.py                 the operations
+    ops_diagram.py         diagram, animation and dialog operations
+    ops_art.py             brush, transform, filter and print operations
+    icons/                 built-in SVG icons for place_icon
     imaging.py             QImage <-> Krita pixels, colour parsing
 ```
 
