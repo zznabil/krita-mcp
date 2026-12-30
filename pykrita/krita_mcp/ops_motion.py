@@ -82,6 +82,14 @@ def _slides(doc, names, background):
         if node.name() == background
         or (node.name().startswith(PREFIX) and node.visible())
     ]
+    if not names and not background and len(top) - len(shared) > 1:
+        # The new-document backdrop is behind every slide, not a blank slide.
+        base = top[0]
+        if base.name() == "Background" and base.type() == "paintlayer" and base.visible():
+            data = bytes(base.pixelData(0, 0, doc.width(), doc.height()))
+            step = max(1, len(data) // (doc.width() * doc.height()))
+            if data == data[:step] * (len(data) // step):
+                shared.append(base)
     keep = {id(node) for node in shared}  # Krita lets layers share a name
     if names:
         pages = [by_name[name] for name in names]

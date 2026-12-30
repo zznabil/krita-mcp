@@ -125,8 +125,8 @@ def op_flat_fill(params):
     lines = resolve_node(doc, _req(params, "layer"))
     imaging.require_pixel_ops(lines)
     w, h = doc.width(), doc.height()
-    if w * h > 20000000:
-        raise OpError("flat_fill handles canvases up to 20 megapixels.")
+    if w * h > 60000000:
+        raise OpError("flat_fill handles canvases up to 60 megapixels.")
     gap = _range(params, "gap", 0, 0, 40)
     expand = _range(params, "expand", 2, 0, 20)
     min_area = _range(params, "min_area", 20, 1, w * h)
@@ -159,6 +159,7 @@ def op_flat_fill(params):
 
     regions = []  # (spans, rgb)
     skipped = 0
+    repeats = []
     if seeds is not None:
         for k, seed in enumerate(seeds):
             if isinstance(seed, dict):
@@ -176,6 +177,7 @@ def op_flat_fill(params):
                               "closing distance of one)".format(k))
             if not free[i]:
                 skipped += 1  # same region as an earlier seed
+                repeats.append(k)
                 continue
             rgb = _rgb(color) if color else colors[len(regions) % len(colors)]
             regions.append((_fill(free, w, i), rgb))
@@ -245,6 +247,8 @@ def op_flat_fill(params):
     result = _describe(doc, node)
     result.update(regions=len(regions), skipped=skipped,
                   colors=["#%02x%02x%02x" % c for _, c in regions[:100]])
+    if repeats:
+        result["seeds_in_an_already_filled_region"] = repeats
     if opaque:
         result["note"] = ("The line layer is opaque; set its blending mode to "
                           "multiply to see the flats under it.")
@@ -393,8 +397,9 @@ def op_export_variants(params):
             sh = _range(item, "height", None, 1, 12000)
             wanted.append((_safe(item.get("name") or "%dx%d" % (sw, sh)), sw, sh))
         else:
-            raise OpError("Unknown size {0!r}; presets are {1}".format(
-                item, ", ".join(sorted(_PRESETS))))
+            raise OpError("Unknown size {0!r}; presets are {1}, or give "
+                          "{{width, height, name}}.".format(
+                              item, ", ".join(sorted(_PRESETS))))
     fit = _arg(params, "fit", "crop")
     if fit not in ("crop", "pad"):
         raise OpError("fit must be crop or pad")

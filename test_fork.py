@@ -255,7 +255,7 @@ class LocalToolGuardTest(unittest.TestCase):
             target = Path(tmp, "a.png")
             target.write_bytes(b"precious")
             with self.assertRaises(mcp_server.BridgeError) as caught:
-                mcp_server.call_tool(
+                mcp_server.call_action(
                     "render", {"input": str(source), "outputs": [str(target)]}
                 )
             self.assertEqual(caught.exception.kind, "exists")
@@ -264,7 +264,7 @@ class LocalToolGuardTest(unittest.TestCase):
     def test_add_svg_takes_exactly_one_source(self):
         for arguments in ({}, {"svg": "<svg/>", "path": "x.svg"}):
             with self.assertRaises(mcp_server.BridgeError) as caught:
-                mcp_server.call_tool("add_svg", arguments)
+                mcp_server.call_action("add_svg", arguments)
             self.assertEqual(caught.exception.kind, "invalid_request")
 
 

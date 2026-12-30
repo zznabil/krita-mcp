@@ -39,13 +39,16 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
                     "description": "[x, y] pairs for one scatter series.",
                 },
                 "csv": _CSV,
+                "font_size": {"type": "number", "description": "Pixels."},
+                "text_color": {"type": "string",
+                               "description": "#ffffff on a dark page."},
                 "columns": {
                     "type": "array",
                     "description": "CSV columns to plot, by name or number.",
                 },
                 "label_column": {
                     "type": "string",
-                    "description": "CSV label column; default first.",
+                    "description": "CSV label column (the x values for scatter); default first.",
                 },
                 "bins": {"type": "integer", "description": "Histogram bins."},
                 "trend": {"type": "boolean"},
@@ -82,7 +85,8 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
             "right-aligned numbers and optional column totals.",
             {
                 "document": DOCUMENT_PROP,
-                "rows": {"type": "array", "items": {"type": "array"}},
+                "rows": {"type": "array", "items": {"type": "array"},
+                         "description": "[[cell, ...], ...]"},
                 "csv": _CSV,
                 "header": {"type": "boolean"},
                 "totals": {"type": "boolean"},
@@ -112,7 +116,8 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
         ),
         tool(
             "math_figure",
-            "Draw a maths figure with true proportions: axes, grid, points, "
+            "Draw a maths figure with true proportions (ranges default to "
+            "-10..10; with axes=false they fit the items): axes, grid, points, "
             "segments, lines, vectors, polygons, circles, angles, shaded area "
             "under a curve (returns the integral), parametric curves and "
             "text, in maths coordinates (y up). Returns lengths, areas and "
@@ -136,7 +141,8 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
             {"document": DOCUMENT_PROP, "text": {"type": "string"},
              "x": {"type": "number"}, "y": {"type": "number"},
              "size": {"type": "number",
-                      "description": "Side in pixels, quiet zone included."},
+                      "description": "Side in pixels, quiet zone included; "
+                      "rounded down to whole pixels per module."},
              "error_correction": {"type": "string",
                                   "enum": ["L", "M", "Q", "H"]},
              "colour": {"type": "string", "description": "Dark colour."}},

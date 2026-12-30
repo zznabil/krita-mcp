@@ -23,7 +23,8 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
              "undoable.",
              on_layer(
                  type={"type": "string", "enum": ["linear", "radial"]},
-                 stops={"type": "array", "items": {"type": "array"}},
+                 stops={"type": "array", "items": {"type": "array"},
+                        "description": "[[position 0-1, colour], ...]"},
                  start=point, end=point, radius=number,
                  opacity=dict(number, description="Percent, default 100."))),
         tool("export_sprite_sheet",
@@ -42,7 +43,9 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
              "mirrors top/bottom, both does four copies, radial rotates `count` "
              "copies around `center` (default the canvas centre).",
              on_layer(
-                 points={"type": "array", "items": {
+                 points={"type": "array",
+                         "description": "[[x, y] or [x, y, pressure 0-1], ...]",
+                         "items": {
                      "type": "array", "items": number,
                      "minItems": 2, "maxItems": 3}},
                  mode={"type": "string", "enum": [

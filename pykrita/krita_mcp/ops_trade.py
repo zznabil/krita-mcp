@@ -9,7 +9,9 @@ import csv as csvlib
 import math
 import os
 
+from .compat import QByteArray
 from .ops import OpError, _guard_overwrite, op, resolve_document
+from .ops import _hide_layers
 from .ops_edu import _Svg, _number, draw_table
 
 # --------------------------------------------------------------------------
@@ -309,6 +311,14 @@ def _scale(doc, params, required):
     return scale
 
 
+_SCALE = "krita_mcp/scale"
+
+
+def _remember_scale(doc, scale):
+    """Note the scale things were drawn at, so takeoff can catch a mismatch."""
+    doc.setAnnotation(_SCALE, "drawing scale", QByteArray(repr(scale).encode()))
+
+
 def _points(value, name, least):
     if not isinstance(value, list) or len(value) < least:
         raise OpError("{0} needs at least {1} [x, y] points".format(name, least))
@@ -335,10 +345,11 @@ def _drawn(doc):
         for shape in node.shapes():
             parts = shape.name().split(":")
             if len(parts) == 3 and parts[0] == "sym" and parts[1] in SYMBOLS:
-                yield "sym", parts[1], 0.0
-            elif len(parts) == 4 and parts[0] == "run" and parts[1] in SERVICES:
-                try:
-                    yield "run", parts[1], float(parts[2])
+                yield "sym", parts[1], 0.0, ""
+            elif len(parts) in (4, 5) and parts[0] == "run" and parts[1] in SERVICES:
+                try:  # run:service:length[:size]:number
+                    size = parts[3] if len(parts) == 5 else ""
+                    yield "run", parts[1], float(parts[2]), size
                 except ValueError:
                     continue
 
@@ -379,24 +390,19 @@ def _draw_symbol(svg, kind, x, y, factor, angle, line):
 
 def _grouped(doc, svg, layer, groups):
     """Add one named group per entry of `groups` (name, svg elements)."""
+    from .ops import _add_to_vector, _repaint, _wrap_svg
+
     body = svg.body
-    node = doc.createVectorLayer(layer)
-    doc.rootNode().addChildNode(node, None)
     for name, elements in groups:
         svg.body = ["<g>"] + elements + ["</g>"]
-        from .ops import _wrap_svg
-
-        added = node.addShapesFromSvg(_wrap_svg(doc, "".join(svg.body)))
-        if not added:
-            node.remove()
+        node, added = _add_to_vector(doc, layer, _wrap_svg(doc, "".join(svg.body)))
+        if node is None:
             raise OpError("Krita could not draw {0}".format(name))
         added[0].setName(name)
     svg.body = body
     doc.setModified(True)
-    from .ops import _repaint
-
     _repaint(doc)
-    return node.name()
+    return layer
 
 
 @op("place_symbols", timeout=120.0, mutates=True)
@@ -493,6 +499,8 @@ def draw_run(params):
         raise OpError("service is one of " + ", ".join(sorted(SERVICES)))
     points = _points(params.get("points"), "points", 2)
     scale = _scale(doc, params, False)
+    if scale:
+        _remember_scale(doc, scale)
     code, _name, colour, dash = SERVICES[service]
     if params.get("greyscale"):
         colour = "#000000"
@@ -520,7 +528,9 @@ def draw_run(params):
         rotate=angle,
     )
     paper = length / pixels
-    name = "run:{0}:{1:.3f}:{2}".format(service, paper, _next_index(doc))
+    size = str(params.get("size") or "").strip().replace(":", " ")
+    name = "run:{0}:{1:.3f}:{2}{3}".format(
+        service, paper, size + ":" if size else "", _next_index(doc))
     layer = _grouped(doc, svg, str(params.get("layer") or service), [(name, svg.body)])
     result = {"layer": layer, "service": service}
     if scale:
@@ -540,10 +550,21 @@ def _area(points):
     )
 
 
+def _csv_cell(cell):
+    """Plain numbers for spreadsheets; text that looks like a formula is quoted."""
+    plain = cell.replace(",", "")
+    try:
+        float(plain)
+        return plain
+    except ValueError:
+        return "'" + cell if cell[:1] and cell[0] in "=+-@" else cell
+
+
 @op("takeoff", timeout=120.0, mutates=True)
 def takeoff(params):
     doc = resolve_document(params.get("document"))
     scale = _scale(doc, params, True)
+    drawn_at = bytes(doc.annotation(_SCALE)).decode()
     real = scale / doc.xRes() * 25.4 / 1000.0  # metres per pixel
     paper = scale / 1000.0  # metres per paper millimetre
     totals, order = {}, []
@@ -555,12 +576,16 @@ def takeoff(params):
             order.append(key)
         totals[key] += quantity
 
+    sized = {}  # drawn item with a pipe or cable size -> its service
     if params.get("include_drawn", True):
-        for kind, name, length in _drawn(doc):
+        for kind, name, length, size in _drawn(doc):
             if kind == "sym":
                 add(SYMBOLS[name][1], 1, "nr")
-            else:
-                add(SERVICES[name][1], length * paper, "m")
+            else:  # each cable or pipe size is its own line
+                item = " ".join(filter(None, (SERVICES[name][1], size)))
+                if size:
+                    sized[item] = SERVICES[name][1]
+                add(item, length * paper, "m")
     for measure in params.get("measures") or []:
         if not isinstance(measure, dict) or not measure.get("name"):
             raise OpError("measures: {name, kind, points}")
@@ -586,7 +611,11 @@ def takeoff(params):
     rates = params.get("rates") or {}
     if not isinstance(rates, dict):
         raise OpError("rates is {item name: price per unit}")
-    unknown = set(rates) - {item for item, _unit in order}
+    # A rate for the service covers every size not priced by itself.
+    for item, base in sized.items():
+        if item not in rates and base in rates:
+            rates = dict(rates, **{item: rates[base]})
+    unknown = set(rates) - {item for item, _unit in order} - set(sized.values())
     if unknown:
         raise OpError(
             "No item called {0}; items are {1}".format(
@@ -635,16 +664,22 @@ def takeoff(params):
         box = [_number(v, "table_rect") for v in rect]
         svg = _Svg(doc)
         draw_table(svg, rows, box, True, None, priced)
+
     if target:
         try:
             with open(target, "w", encoding="utf-8-sig", newline="") as handle:
                 # A leading = + - @ would run as a formula in a spreadsheet.
                 csvlib.writer(handle).writerows(
-                    [["'" + c if c[:1] in "=+-@" else c for c in row] for row in rows]
-                )
+                    [[_csv_cell(c) for c in row] for row in rows])
         except OSError as exc:
             raise OpError("Cannot write {0}: {1}".format(target, exc))
         result["csv"] = target
+    if drawn_at and abs(float(drawn_at) - scale) > scale / 100:
+        result["warning"] = ("The drawing was made at 1:{0:g} but is measured "
+                             "at 1:{1:g}".format(float(drawn_at), scale))
     if svg is not None:
+        hidden = _hide_layers(doc, "quantities")
+        if hidden:
+            result["hidden"] = hidden
         result["layer"] = svg.layer("quantities")[0]
     return result

@@ -12,7 +12,7 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
              "Walls, openings and rooms are in real millimetres; scale 50 means 1:50.",
              {"document": DOCUMENT_PROP, "scale": number,
               "walls": {"type": "array", "items": line,
-                        "description": "Polylines; repeat the first point to close."},
+                        "description": "[[[x, y], ...], ...] polylines; repeat the first point to close."},
               "thickness": dict(number, description="Wall thickness, default 200."),
               "openings": {"type": "array", "items": {"type": "object"},
                            "description": "{type: door|window, wall, segment, at (mm along "
@@ -27,7 +27,8 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
              "in mm at the given scale, on a new vector layer.",
              {"document": DOCUMENT_PROP, "from": point, "to": point, "scale": number,
               "offset": dict(number, description="Paper mm from the points, default 8; "
-                                                 "negative for the other side."),
+                                                 "positive is left of from->to as seen on screen, "
+                                                 "negative the other side."),
               "name": string},
              required=["from", "to", "scale"]),
         tool("title_block",

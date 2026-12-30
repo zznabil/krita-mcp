@@ -52,7 +52,8 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
              "vector shapes; labels never overlap. Give `events` (all dated, "
              "placed to scale; or all undated, in the order given) or `tasks` "
              "(Gantt: start plus end or duration; duration is end minus start, "
-             "and 0 makes a milestone).",
+             "and 0 makes a milestone; so end is the day after the last one "
+             "worked).",
              {"events": objects(["label"], label=string, date=when, note=string),
               "tasks": objects(["label", "start"], label=string, start=when,
                                end=when,

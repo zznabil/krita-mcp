@@ -568,7 +568,7 @@ def op_build_diagram(params):
                 "layer": _layer_key(node_layer),
                 "from": nodes[a]["id"],
                 "to": nodes[b]["id"],
-                "route": "elbow",
+                "route": "loop" if flipped else "elbow",
                 "arrow": "end",
                 "stroke": stroke,
                 "width": line_width * factor,
@@ -856,7 +856,15 @@ def op_annotate(params):
     def inside(x, y, w, h):
         return (max(0.0, min(x, doc.width() - w)), max(0.0, min(y, doc.height() - h)))
 
+    from .ops_biz import _wrap  # ops_biz imports this module first
+
     def note(x, y, text, colour):
+        # Long notes wrap instead of running off the picture.
+        room = max(size * 8, min(doc.width() * 0.45, doc.width() - size))
+        text = "\n".join(
+            line for part in text.split("\n")
+            for line in _wrap(part, room, lambda t: _text_size(t, size)[0])[0] or [""]
+        ) or text
         w, h = _text_size(text, size)
         w, h = w + size * 0.8, h + size * 0.4
         x, y = inside(x, y, w, h)

@@ -24,8 +24,12 @@ from .compat import (
 from . import imaging
 from .imaging import parse_color
 from .ops import (
+    _check_on_canvas,
     OpError,
+    NO_START,
     _abspath,
+    _children,
+    _insert_node,
     _arg,
     _as_bool,
     _as_float,
@@ -77,7 +81,7 @@ def _rect(doc, raw, key):
     return tuple(out)
 
 
-def _add_vector(doc, params, default, body):
+def _add_vector(doc, params, default, body, under=None):
     """Add SVG drawn in canvas pixels to a vector layer, making it if missing."""
     name = str(_arg(params, "layer", default))
     node = None
@@ -96,7 +100,12 @@ def _add_vector(doc, params, default, body):
     created = node is None
     if created:
         node = doc.createVectorLayer(name)
-        doc.rootNode().addChildNode(node, None)
+        root = doc.rootNode()
+        names = [n.name() for n in _children(root)]
+        if under in names:
+            _insert_node(root, node, names.index(under) + 1)
+        else:
+            root.addChildNode(node, None)
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" width="{0:.6f}pt" '
         'height="{1:.6f}pt" viewBox="0 0 {2} {3}">{4}</svg>'
@@ -148,11 +157,15 @@ def op_panel_layout(params):
     rows = _req(params, "rows")
     if not isinstance(rows, list) or not 0 < len(rows) <= 12:
         raise OpError("rows must be a list of 1-12 rows")
-    if params.get("area") is None:
+    inner = bytes(doc.annotation(_INNER))
+    if params.get("area") is None and inner:
+        ax, ay, aw, ah = (float(v) for v in inner.split())
+    elif params.get("area") is None:
         m = doc.width() * 0.06
         ax, ay, aw, ah = m, m, doc.width() - 2 * m, doc.height() - 2 * m
     else:
         ax, ay, aw, ah = _rect(doc, params["area"], "area")
+        _check_on_canvas(doc, ax, ay, aw, ah, "area")
     gx = _num(params, "gutter_x", round(doc.width() * 0.012), 0, 2000)
     gy = _num(params, "gutter_y", round(doc.width() * 0.028), 0, 2000)
     border = _num(params, "border", max(2, round(doc.xRes() * 0.8 / MM)), 0, 500)
@@ -162,6 +175,10 @@ def op_panel_layout(params):
     for i, row in enumerate(rows):
         if not isinstance(row, dict):
             row = {"columns": row}
+        unknown = set(row) - {"columns", "height", "slant", "column_slants"}
+        if unknown:
+            raise OpError("rows[{0}] has unknown keys: {1}".format(
+                i, ", ".join(sorted(unknown))))
         columns = _weights(row.get("columns", 1), "rows[{0}].columns".format(i))
         height = _as_float(row.get("height", 1), "height")
         if not 0 < height <= 100000:
@@ -317,8 +334,9 @@ def _wrap(metrics, text, width):
                 line += " "
             for ch in word:
                 if line and metrics.horizontalAdvance(line + ch) > width:
-                    lines.append(line.rstrip())
-                    line = ""
+                    carry = len(line) > 1 and ch in NO_START
+                    lines.append(line[: -1 if carry else None].rstrip())
+                    line = line[-1] if carry else ""
                 line += ch
         lines.append(line)
     return lines
@@ -330,8 +348,17 @@ def _columns(text, per_column):
     for paragraph in text.split("\n"):
         while len(paragraph) > per_column:
             cut = per_column
-            while cut > 1 and paragraph[cut] in "、。！？…」』）ー!?.,":
+            while cut > 1 and (
+                paragraph[cut] in "、。！？…」』）】〕ー!?.,"
+                or paragraph[cut - 1] in "「『（【〔("
+                or (paragraph[cut - 1].isdigit()
+                    and paragraph[cut] in "月日年時分秒円人個歳%％")
+                or (paragraph[cut - 1 : cut + 1].isascii()
+                    and paragraph[cut - 1 : cut + 1].isalnum())
+            ):
                 cut -= 1
+            if cut == 1:  # one long run: split it anyway
+                cut = per_column
             out.append(paragraph[:cut])
             paragraph = paragraph[cut:]
         out.append(paragraph)
@@ -349,10 +376,15 @@ def _fit_text(params, cx, cy, width, height, vertical):
     fitted = min(2000, max(8, min(width, height) / 3.5))
     largest = int(_num(params, "font_size", fitted, 4, 2000))
     size = largest
+    # Shrink rather than rewrap when the writer's columns nearly fit.
+    paragraphs = text.split("\n")
+    keep = max(map(len, paragraphs)) * largest * 0.6 * 1.05 <= height
     while size >= 4:
         if vertical:
             columns = _columns(text, max(1, int(height / (size * 1.05))))
-            if len(columns) * size * 1.35 <= width:
+            if len(columns) * size * 1.35 <= width and (
+                not keep or len(columns) == len(paragraphs)
+            ):
                 lines = columns
                 break
         else:
@@ -400,6 +432,7 @@ def op_speech_balloon(params):
                              ("x", "y", "width", "height")}, "balloon")
     if w < 20 or h < 20:
         raise OpError("A balloon needs at least 20 x 20 pixels.")
+    _check_on_canvas(doc, x, y, w, h, "balloon")
     cx, cy, rx, ry = x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0
     target = params.get("tail_to")
     if target is not None:
@@ -432,8 +465,12 @@ def op_speech_balloon(params):
             body += '<circle cx="{0:.2f}" cy="{1:.2f}" r="{2:.2f}" {3}/>'.format(
                 sx + (target[0] - sx) * t, sy + (target[1] - sy) * t, base * k, paint)
     layer = _add_vector(doc, params, "Balloons", body + text)
-    return {"layer": layer, "shape": shape, "vertical": vertical,
-            "font_size": size, "lines": lines}
+    result = {"layer": layer, "shape": shape, "vertical": vertical,
+              "font_size": size, "lines": lines}
+    if lines and size < 8:
+        result["note"] = ("text is too small to read; use a larger balloon "
+                          "or shorter text")
+    return result
 
 
 # --------------------------------------------------------------------------
@@ -523,7 +560,7 @@ def op_effect_lines(params):
         " ".join(_path(p) for p in pieces),
         _colour("fill", _arg(params, "color", "#000000")))
     default = "Focus lines" if kind == "focus" else "Speed lines"
-    layer = _add_vector(doc, params, default, body)
+    layer = _add_vector(doc, params, default, body, under="Balloons")
     return {"layer": layer, "kind": kind, "lines": len(pieces)}
 
 
@@ -538,7 +575,8 @@ def op_screentone(params):
     if doc.colorModel() != "RGBA" or doc.colorDepth() != "U8":
         raise OpError("screentone needs an RGBA/U8 document; this one is {0}/{1}."
                       .format(doc.colorModel(), doc.colorDepth()))
-    lpi = _num(params, "lpi", 60, 5, 200)
+    # The default stays printable at low resolutions.
+    lpi = _num(params, "lpi", max(5, min(60, int(doc.xRes() / 3))), 5, 200)
     pitch = doc.xRes() / lpi
     if pitch < 3:
         raise OpError(
@@ -644,6 +682,8 @@ def op_screentone(params):
 # manuscript template
 # --------------------------------------------------------------------------
 
+_INNER = "krita_mcp/inner-frame"
+
 # paper, trim (finished page), inner frame in millimetres
 _SIZES = {
     "b4": ((257, 364), (182, 257), (150, 220)),
@@ -694,6 +734,8 @@ def op_manga_template(params):
     doc.setVerticalGuides([float(v) for v in vertical])
     doc.setHorizontalGuides([float(v) for v in horizontal])
     doc.setGuidesVisible(True)
+    frame = " ".join(str(boxes["inner"][k]) for k in ("x", "y", "width", "height"))
+    doc.setAnnotation(_INNER, "manga inner frame", QByteArray(frame.encode()))
     doc.waitForDone()
     _refresh(doc)
     return {"name": name, "width": width, "height": height, "dpi": dpi,
@@ -736,7 +778,13 @@ def _page(item):
         return image, dpi if 30 <= dpi <= 2400 else 300.0
     if os.path.isabs(path):
         raise OpError("No file at {0}".format(path), kind="not_found")
-    doc = resolve_document(item)
+    try:
+        doc = resolve_document(item)
+    except OpError as exc:
+        if exc.kind != "not_found":
+            raise
+        raise OpError("No open document or file matches {0!r}; file paths must "
+                      "be absolute.".format(item), kind="not_found")
     doc.waitForDone()
     _refresh(doc)
     doc.waitForDone()

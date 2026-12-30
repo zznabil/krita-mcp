@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import unicodedata
 
 SIZES = {
     "landscape": (1920, 1080),
@@ -32,12 +33,6 @@ MOTIONS = (
 TRANSITIONS = ("cut", "fade", "flash")
 FITS = ("cover", "contain", "blur")
 STILLS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
-FONTS = (
-    "C:/Windows/Fonts/impact.ttf",
-    "C:/Windows/Fonts/arialbd.ttf",
-    "/System/Library/Fonts/Supplemental/Impact.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-)
 MAX_SECONDS = 600
 
 
@@ -134,22 +129,33 @@ def _camera(motion, frames, period, fps):
 
 
 def _caption(text, index, width, height, folder):
-    font = next((path for path in FONTS if os.path.isfile(path)), None)
-    if font is None:
-        raise ValueError("No caption font found on this system.")
-    size = max(12, int(min(width, height) * 0.07))
-    columns = max(8, int(width * 0.86 / (size * 0.52)))
+    """Burn a caption in with libass, which falls back per character for
+    Japanese, Arabic, emoji and the like (drawtext has a single font)."""
+    size = max(12, int(min(width, height) * 0.075))
+    columns = max(8, int(width * 0.86 / (size * 0.5)))
     lines = []
     for line in str(text).splitlines():
-        lines.extend(textwrap.wrap(line, columns) or [""])
-    name = "caption{0}.txt".format(index)
+        wide = sum(unicodedata.east_asian_width(c) in "WF" for c in line)
+        fit = columns // 2 if wide * 2 > len(line) else columns
+        lines.extend(textwrap.wrap(line, fit) or [""])
+    # Braces and backslashes are markup in ASS.
+    body = "\\N".join(
+        line.replace("\\", "\\\u2060").replace("{", "\\{").replace("}", "\\}")
+        for line in lines
+    )
+    middle = min(int(height * 0.72), int(height * 0.84 - len(lines) * size * 0.6))
+    name = "caption{0}.ass".format(index)
     with open(os.path.join(folder, name), "w", encoding="utf-8", newline="\n") as out:
-        out.write("\n".join(lines))
-    return (
-        ",drawtext=fontfile='{0}':textfile={1}:expansion=none:fontsize={2}"
-        ":fontcolor=white:borderw={3}:bordercolor=black:line_spacing={4}"
-        ":text_align=C:x=(w-text_w)/2:y='min(h*0.76-text_h/2,h*0.96-text_h)'"
-    ).format(font.replace(":", "\\:"), name, size, max(2, size // 12), size // 8)
+        out.write(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: {w}\nPlayResY: {h}\n"
+            "WrapStyle: 2\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, "
+            "PrimaryColour, OutlineColour, Bold, Outline, Shadow, Alignment\n"
+            "Style: c,Arial,{s},&H00FFFFFF,&H00000000,-1,{o},0,5\n\n[Events]\n"
+            "Format: Start, End, Style, Text\n"
+            "Dialogue: 0:00:00.00,9:00:00.00,c,{{\\pos({x},{y})}}{t}\n".format(
+                w=width, h=height, s=size, o=max(2, size // 14),
+                x=width // 2, y=middle, t=body))
+    return ",ass=" + name
 
 
 def _scene(index, scene, clip, folder, bridge):
@@ -160,7 +166,10 @@ def _scene(index, scene, clip, folder, bridge):
         raise ValueError(where + " needs exactly one of file or document.")
     if scene.get("document") is not None:
         path = os.path.join(folder, "still{0}.png".format(index))
-        bridge.call("export_document", {"document": scene["document"], "path": path})
+        exported = bridge.call(
+            "export_document", {"document": scene["document"], "path": path})
+        if exported.get("note"):
+            clip["notes"].append("{0}: {1}".format(where, exported["note"]))
     else:
         path = _existing(scene["file"])
     still = os.path.splitext(path)[1].lower() in STILLS
@@ -189,11 +198,15 @@ def _scene(index, scene, clip, folder, bridge):
         seconds = (length - start) if length else 3.0
     if not 0 < seconds <= MAX_SECONDS:
         raise ValueError(
-            "{0} would last {1:.2f} s; use 0 to {2}.".format(
+            "{0} would last {1:.2f} s; use more than 0, at most {2}.".format(
                 where, seconds, MAX_SECONDS
             )
         )
     frames = max(1, int(round(seconds * fps)))
+    if not still and length and start + seconds > length + 0.05:
+        clip["notes"].append(
+            "{0}: the video ends after {1:.1f} s; its last frame is held for "
+            "{2:.1f} s.".format(where, length - start, start + seconds - length))
     duration = "{0:.5f}".format(frames / float(fps))
 
     motion = scene.get("motion", "none")
@@ -275,6 +288,7 @@ def _render_clip(args, bridge):
         "fps": fps,
         "bpm": bpm,
         "fit": args.get("fit", "cover"),
+        "notes": [],
     }
     music = _existing(args["audio"]) if args.get("audio") else None
     audio_start = float(args.get("audio_start", 0))
@@ -343,7 +357,7 @@ def _render_clip(args, bridge):
         finally:
             if os.path.exists(partial):
                 os.remove(partial)
-    return {
+    result = {
         "path": target,
         "seconds": round(frames / float(fps), 3),
         "width": clip["width"],
@@ -351,6 +365,9 @@ def _render_clip(args, bridge):
         "scenes": len(args["scenes"]),
         "bytes": os.path.getsize(target),
     }
+    if clip["notes"]:
+        result["notes"] = clip["notes"]
+    return result
 
 
 def build(tool, DOCUMENT_PROP, LAYER_PROP):
@@ -391,7 +408,8 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
             "Edit images, open documents and video cuts into an .mp4, .webm or "
             ".gif with ffmpeg: camera moves (punch hits every beat when bpm is "
             "set), fade or flash transitions, captions, blurred vertical reframe "
-            "and a music track.",
+            "and a music track (`audio`). An open animated document shows "
+            "its current frame.",
             {
                 "path": text,
                 "scenes": {"type": "array", "items": scene, "minItems": 1},

@@ -105,7 +105,7 @@ def main():
         check("calibration gives 1:50", got["scale"] == 50, got["scale"])
         check("drawn symbols and runs are included",
               items["Socket outlet"]["quantity"] == 2
-              and items["Cold water pipe"]["quantity"] == 6.0
+              and items["Cold water pipe 22mm"]["quantity"] == 6.0
               and items["Power wiring"]["quantity"] == 7.5, got["items"])
         check("area and amounts are right",
               items["Floor tiles"]["quantity"] == 12.0

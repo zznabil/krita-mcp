@@ -29,7 +29,7 @@ LIVE = ["test_mcp.py"] + sorted(
 
 
 def call(name):
-    return json.loads(mcp_server.call_tool(name, {})[0]["text"])
+    return json.loads(mcp_server.call_action(name, {})[0]["text"])
 
 
 def restart_krita():
@@ -39,7 +39,7 @@ def restart_krita():
             d for d in call("status")["documents"]
             if d["file_name"] or not d["name"].startswith("mcp vector test")
         ]
-    except mcp_server.BridgeError:
+    except (mcp_server.BridgeError, mcp_server.BridgeUnavailable):
         open_documents = []  # Krita is not running
     if open_documents:
         sys.exit("Krita has open documents. Save and close them first.")
@@ -59,7 +59,7 @@ def restart_krita():
         time.sleep(1)
         dialog = call("inspect_dialog")
         if dialog["open"] and dialog["title"].startswith("Recover Files"):
-            mcp_server.call_tool("answer_dialog", {"button": "Cancel"})
+            mcp_server.call_action("answer_dialog", {"button": "Cancel"})
             break
 
 

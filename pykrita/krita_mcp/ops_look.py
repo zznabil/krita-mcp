@@ -9,6 +9,7 @@ import random
 from xml.sax.saxutils import escape
 
 from . import imaging
+from .ops_publish import _families
 from .compat import (
     QBuffer,
     QByteArray,
@@ -379,6 +380,9 @@ def _text_svg(lines, size, centre, first_baseline, family, outlined):
     return "".join(out)
 
 
+_BAR = "krita_mcp/meme-bar"
+
+
 @op("make_meme", timeout=180.0, mutates=True)
 def op_make_meme(params):
     doc = resolve_document(params.get("document"))
@@ -393,7 +397,24 @@ def op_make_meme(params):
     family = str(_arg(params, "font", "Impact"))
     if any(c in family for c in "\"'<>&"):
         raise OpError("font is not a valid family name.")
+    if family != "Impact" and family.lower() not in {f.lower() for f in _families()}:
+        raise OpError("No font {0!r} is installed; see list_fonts.".format(family),
+                      kind="not_found")
     width, height = doc.width(), doc.height()
+    # Calling again replaces the earlier meme text and its caption bar.
+    old = [n for n in doc.topLevelNodes()
+           if n.name().startswith("Meme text") and n.visible()]
+    previous = bytes(doc.annotation(_BAR)).decode().split()
+    if old:
+        for node in old:
+            node.setVisible(False)
+        # Crop the old bar only if the canvas is still as that call left it.
+        if len(previous) == 3 and previous[1:] == [str(width), str(height)]:
+            height -= int(previous[0])
+            doc.resizeImage(0, int(previous[0]), width, height)
+            doc.waitForDone()
+    if previous:
+        doc.removeAnnotation(_BAR)
     unit = min(width, height)
     room = width * 0.94
 
@@ -405,6 +426,8 @@ def op_make_meme(params):
         _check_area(width, height + bar)
         # The canvas grows upwards, so the picture stays where it is under it.
         doc.resizeImage(0, -bar, width, height + bar)
+        doc.setAnnotation(_BAR, "meme caption bar", QByteArray(
+            "{0} {1} {2}".format(bar, width, height + bar).encode()))
         doc.waitForDone()
         height += bar
         parts.append(
@@ -432,7 +455,10 @@ def op_make_meme(params):
             'height="{1}">{2}</svg>'.format(width, height, "".join(parts)),
         }
     )
-    return {"layer": name, "width": width, "height": height, "caption_bar": bar}
+    result = {"layer": name, "width": width, "height": height, "caption_bar": bar}
+    if old:
+        result["hidden"] = [n.name() for n in old]
+    return result
 
 
 @op("add_glow", timeout=600.0, mutates=True)

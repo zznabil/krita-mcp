@@ -21,6 +21,7 @@ from .imaging import parse_color
 from .ops import (  # noqa: F401
     OpError,
     _abspath,
+    _check_setting,
     _arg,
     _as_bool,
     _as_float,
@@ -247,9 +248,12 @@ def op_paint_stroke(params):
             view.setBrushSize(size)
         used_size = view.brushSize()
         view.setPaintingOpacity(1.0)
+        # Eraser presets carry the "erase" mode; forcing normal painted black.
+        erasing = view.currentBlendingMode() == "erase"
         view.setEraserMode(False)
         view.setDisablePressure(False)
-        view.setCurrentBlendingMode("normal")
+        view.setCurrentBlendingMode(
+            "erase" if erasing and opacity == 100 else "normal")
         if color is not None:
             managed = ManagedColor("RGBA", "U8", "")
             managed.setComponents(
@@ -310,7 +314,10 @@ def op_paint_stroke(params):
                 )
                 painter = QPainter(base)
                 painter.setOpacity(opacity / 100.0)
-                if node.alphaLocked():
+                if erasing:
+                    painter.setCompositionMode(
+                        QPainter.CompositionMode_DestinationOut)
+                elif node.alphaLocked():
                     painter.setCompositionMode(QPainter.CompositionMode_SourceAtop)
                 painter.drawImage(0, 0, imaging.read_node_image(temp, rect))
                 painter.end()
@@ -791,6 +798,7 @@ def _configured(flt, name, settings):
                     name, key, ", ".join(sorted(known)) or "(none)"
                 )
             )
+        _check_setting(name, key, known[key], value)
         config.setProperty(key, value)
     flt.setConfiguration(config)
     return dict(flt.configuration().properties())

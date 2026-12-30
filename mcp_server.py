@@ -23,6 +23,7 @@ import threading
 import time
 
 import svgprep
+import toolset
 import tools_art
 import tools_diagram
 import tools_biz
@@ -39,7 +40,7 @@ import tools_studio
 import tools_trade
 
 SERVER_NAME = "krita"
-SERVER_VERSION = "1.4.0"
+SERVER_VERSION = "2.0.0"
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 PREFERRED_PROTOCOL = "2025-06-18"
@@ -283,7 +284,7 @@ DRAW_COMMAND = {
         "anchor (top-left|baseline|center); \\n starts a new line\n"
         "- linear_gradient: x, y, w, h, stops [[0,\"#000\"],[1,\"#fff\"]], "
         "direction (horizontal|vertical|diagonal)\n"
-        "- radial_gradient: x, y, w, h, stops\n"
+        "- radial_gradient: x, y, w, h (or cx, cy, radius), stops\n"
         "- image: x, y, w, h, data (base64 PNG/JPEG) to paste a bitmap\n"
         "- clear: x, y, w, h to erase back to transparency\n"
         "Colours accept #rrggbb, #rrggbbaa, SVG names, or [r,g,b,a]."
@@ -307,7 +308,7 @@ DRAW_COMMAND = {
         "cap": {"type": "string", "enum": ["flat", "square", "round"]},
         "join": {"type": "string", "enum": ["miter", "bevel", "round"]},
         "close": {"type": "boolean"},
-        "points": {"type": "array", "items": {
+        "points": {"type": "array", "description": "[[x, y], ...]", "items": {
             "type": "array", "items": {"type": "number"},
             "minItems": 2, "maxItems": 2}},
         "text": {"type": "string"},
@@ -319,7 +320,8 @@ DRAW_COMMAND = {
                    "enum": ["top-left", "baseline", "center"]},
         "direction": {"type": "string",
                       "enum": ["horizontal", "vertical", "diagonal"]},
-        "stops": {"type": "array", "items": {"type": "array"}},
+        "stops": {"type": "array", "items": {"type": "array"},
+                  "description": "[[position 0-1, colour], ...]"},
         "data": {"type": "string", "description": "base64 image bytes"},
     },
     "required": ["type"],
@@ -602,7 +604,8 @@ TOOLS = [
           "color_profile": {"type": "string", "default": "",
                             "description": "Empty for Krita's default."},
           "background": {"type": ["string", "array"],
-                         "description": "Optional fill colour, e.g. #ffffff."}},
+                         "description": "Fill colour; default opaque white, "
+                                        "#00000000 for transparent."}},
          required=["width", "height"]),
 
     tool("open_document",
@@ -701,6 +704,10 @@ TOOLS = [
                             "description": "See list_capabilities."},
           "visible": {"type": "boolean"},
           "locked": {"type": "boolean"},
+          "inherit_alpha": {"type": "boolean",
+                            "description": "Clip to the layers below."},
+          "alpha_locked": {"type": "boolean",
+                           "description": "Paint only over existing pixels."},
           "select": {"type": "boolean", "default": False,
                      "description": "Also make this the active layer."}}),
 
@@ -761,7 +768,8 @@ TOOLS = [
          {"document": DOCUMENT_PROP, "layer": LAYER_PROP}),
 
     tool("add_svg",
-         "Add SVG shapes on top of a vector layer, keeping them editable. One "
+         "Add an SVG document's shapes on top of a vector layer, keeping them "
+         "editable (svg has one <svg> root). One "
          "SVG px is one canvas pixel. `<use>`/`<symbol>` and inherited fonts "
          "are handled. A `<g>` becomes one shape. An unknown layer name creates "
          "that vector layer. Not undoable.",
@@ -846,7 +854,7 @@ TOOLS = [
          transform=_list_capabilities),
 
     tool("trigger_action",
-         "Fire a Krita menu action by its internal id -- the escape hatch for "
+         "Fire a Krita menu action by `name` (its internal id) -- the escape hatch for "
          "anything with no dedicated tool. Useful ids: edit_undo, edit_redo, "
          "deselect, select_all, invert_selection. Returns at once; if the "
          "action opens a window, use inspect_dialog. An unanswered window is "
@@ -878,7 +886,7 @@ TOOLS_BY_NAME = {t["name"]: t for t in TOOLS}
 
 
 def public_tools():
-    return [{k: v for k, v in t.items() if not k.startswith("_")} for t in TOOLS]
+    return toolset.public_tools(TOOLS_BY_NAME)
 
 
 # ---------------------------------------------------------------------------
@@ -1065,6 +1073,20 @@ _last_call = 0.0
 
 
 def call_tool(name, arguments):
+    """Run one public (grouped) tool call; returns MCP content blocks."""
+    try:
+        action, args, answer = toolset.route(name, arguments or {}, TOOLS_BY_NAME)
+    except ValueError as exc:
+        raise BridgeError(
+            "invalid_arguments" if name in toolset.GROUPS else "unknown_tool",
+            str(exc))
+    if answer is not None:
+        return [{"type": "text", "text": answer}]
+    return call_action(action, args)
+
+
+def call_action(name, arguments):
+    """Validate and run one action by name."""
     spec = TOOLS_BY_NAME.get(name)
     if spec is None:
         raise BridgeError("unknown_tool",
@@ -1079,7 +1101,8 @@ def call_tool(name, arguments):
             "invalid_arguments",
             "{0} was not called: the arguments do not match its input "
             "schema.\n{1}".format(name, "\n".join(
-                "- " + line for line in problems)))
+                "- " + line for line in problems)),
+            toolset.describe(spec))
 
     args = dict(arguments)
     if spec["_local"] is not None:
@@ -1205,11 +1228,14 @@ class Server:
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             "instructions": (
-                "Drives Krita. If it does not answer, call `start_krita`. For "
-                "diagrams and labels use vector layers: `add_svg`, "
-                "`list_shapes`, `edit_text`, `remove_shapes`. To only convert "
-                "an SVG or .kra file, call `render`. Use `draw` for pixels. "
-                "Check your work with `get_image`. Replacing files: set "
+                "Drives Krita. Tools group actions: call {action, args}; "
+                "{action: 'help', args: {action}} gives an action's full "
+                "schema. If Krita does not answer, call app `start_krita`. For "
+                "diagrams and labels use vector layers: diagram "
+                "`build_diagram`, or vector `add_svg`, `list_shapes`, "
+                "`edit_text`. To only convert an SVG or .kra file, export "
+                "`render`. Pixels: paint `draw`. Check your work with inspect "
+                "`get_image`. Replacing files: set "
                 "overwrite=true only for files you made in this task or when "
                 "the user asked; otherwise ask first. Keep the user's original: "
                 "`save_document` without a path overwrites the opened file, so "
@@ -1244,7 +1270,10 @@ class Server:
             return {"content": [{"type": "text", "text": "{0}: {1}".format(
                 type(exc).__name__, exc)}], "isError": True}
 
-        log("{0} ok in {1:.0f}ms".format(name, (time.time() - started) * 1000))
+        action = arguments.get("action")
+        log("{0}{1} ok in {2:.0f}ms".format(
+            name, "." + action if isinstance(action, str) else "",
+            (time.time() - started) * 1000))
         return {"content": content, "isError": False}
 
 
@@ -1359,12 +1388,13 @@ def main():
                         help="read --call parameters from a JSON file "
                              "(avoids shell quoting)")
     parser.add_argument("--list-tools", action="store_true",
-                        help="print the MCP tool names and exit")
+                        help="print the MCP tools and their actions and exit")
     args = parser.parse_args()
 
     if args.list_tools:
-        for spec in TOOLS:
-            print("{0:<20} -> op {1}".format(spec["name"], spec["_op"]))
+        for group, (_, actions) in toolset.GROUPS.items():
+            print("{0}: {1}".format(group, " ".join(actions)))
+        print(toolset.SOLO)
         return 0
     if args.selftest:
         return cli_selftest()

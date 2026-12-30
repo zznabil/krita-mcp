@@ -3,7 +3,8 @@
 import math
 from xml.sax.saxutils import escape
 
-from .ops import OpError, _repaint, _wrap_svg, op, resolve_document
+from .ops_trade import _remember_scale
+from .ops import OpError, _repaint, _wrap_svg, op, resolve_document, _add_to_vector
 
 _SCALES = (1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000)
 _PT = 72.0 / 25.4  # points per paper millimetre
@@ -56,6 +57,7 @@ def _layer(doc, name, body):
 def op_floor_plan(params):
     doc = resolve_document(params.get("document"))
     scale = _num(params.get("scale"), "scale", True)
+    _remember_scale(doc, scale)
     thick = _num(params.get("thickness", 200), "thickness", True)
     margin = max(0.0, _num(params.get("margin", 15), "margin"))
     walls = params.get("walls")
@@ -90,6 +92,7 @@ def op_floor_plan(params):
                     'stroke-linejoin="miter" stroke-linecap="{2}"/>'.format(
                         path + ("Z" if closed else ""), width, "butt" if closed else "square"))
 
+    cut = {}  # (wall, segment) -> the spans already opened
     for item in params.get("openings") or []:
         if not isinstance(item, dict) or item.get("type") not in ("door", "window"):
             raise OpError("each opening needs type door or window")
@@ -103,6 +106,10 @@ def op_floor_plan(params):
         span = _num(item.get("width", 900), "width", True)
         if at < 0 or at + span > length + 1e-6:
             raise OpError("opening at {0:g} width {1:g} exceeds the {2:g} mm segment".format(at, span, length))
+        spans = cut.setdefault((index, segment), [])
+        if any(at < end and start < at + span for start, end in spans):
+            raise OpError("opening at {0:g} width {1:g} overlaps another opening".format(at, span))
+        spans.append((at, at + span))
         ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
         side = -1 if item.get("flip") else 1
         nx, ny = -uy * side, ux * side
@@ -177,7 +184,13 @@ def op_add_dimension(params):
     up = math.radians(angle - 90)
     mx, my = pt(((a[0] + b[0]) / 2, (a[1] + b[1]) / 2), 0, offset)
     body.append(_text(mx + math.cos(up) * 1.2 * _PT, my + math.sin(up) * 1.2 * _PT, label, 2.8, angle))
-    node = _layer(doc, str(params.get("name") or "dimension"), "".join(body))
+    # One layer per name, so a plan's dimensions do not pile up as layers.
+    node, _shapes = _add_to_vector(
+        doc, str(params.get("name") or "dimension"), _wrap_svg(doc, "".join(body)))
+    if node is None:
+        raise OpError("Krita parsed no shapes")
+    doc.setModified(True)
+    _repaint(doc)
     return {"layer": node.name(), "real_mm": round(real, 1), "label": label}
 
 

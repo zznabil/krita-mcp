@@ -12,6 +12,7 @@ import re
 from . import imaging
 from .compat import QColor, QFont, QFontMetricsF, QImage, QPainter, QPointF, QRectF, Qt
 from .ops import OpError, _abspath, _as_bool, _guard_overwrite, op, resolve_document
+from .ops import NO_START, _hide_layers
 from .ops_edu import _box, _number, _Svg
 
 _PALETTE = ("#0072b2", "#e69f00", "#009e73", "#d55e00", "#cc79a7", "#56b4e9")
@@ -117,6 +118,10 @@ def _wrap(text, width, measure, max_lines=None, break_words=True):
         if line:
             lines.append(line)
         line = part
+        # CJK may not start a line with closing punctuation; ".NET" may.
+        if (part[0] in NO_START and not part[0].isascii()
+                and lines and len(lines[-1]) > 1):
+            line, lines[-1] = lines[-1][-1] + part, lines[-1][:-1].rstrip()
         while measure(line) > width:
             if not break_words:
                 return None, True
@@ -461,8 +466,10 @@ def kanban_board(params):
                 )
             drawn += 1
             y += card_h + pad
+    hidden = _hide_layers(doc, "kanban")  # a new board replaces the old one
     name, shapes = svg.layer("kanban")
     return {
+        "hidden": hidden,
         "layer": name,
         "shapes": shapes,
         "cards_drawn": drawn,
@@ -871,7 +878,7 @@ def ad_set(params):
     except OSError as exc:
         raise OpError("Cannot create folder {0}: {1}".format(folder, exc))
 
-    files, low = [], []
+    files, low, small = [], [], []
     for path, variant, size_name, width, height, layout in jobs:
         image, report = _render(width, height, layout, logo, background, colours)
         if not image.save(path, "PNG"):
@@ -894,9 +901,17 @@ def ad_set(params):
         if variant:
             entry["variant"] = variant
         files.append(entry)
+        small += [
+            {"path": path, "element": k, "px": v["size"]}
+            for k, v in layout.items()
+            if k != "logo" and v["size"] < 10
+        ]
         low += [
             {"path": path, "element": k, "ratio": round(v[0], 2), "needs": v[1]}
             for k, v in report.items()
             if v[0] < v[1]
         ]
-    return {"files": files, "low_contrast": low}
+    result = {"files": files, "low_contrast": low}
+    if small:  # unreadable at 1x: shorten the text or drop it for that size
+        result["tiny_text"] = small
+    return result

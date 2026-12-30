@@ -8,7 +8,7 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
             "Grade the whole picture with a preset (phonk, aura, vhs, cinematic, "
             "noir, dreamy, deepfry) as a new layer on top. The artwork is not changed: "
             "delete the layer to undo, or lower strength. A new look hides the "
-            "previous one.",
+            "previous one. It is a baked copy: apply it again after later edits.",
             {
                 "document": DOCUMENT_PROP,
                 "look": {
@@ -33,7 +33,8 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
             "make_meme",
             "Meme text on the open picture: Impact top and bottom lines (upper "
             "case, outlined) and/or a white caption bar added above it. Text is "
-            "auto-sized and stays editable on a vector layer.",
+            "auto-sized and stays editable on a vector layer. Calling again "
+            "replaces the earlier meme text, so give all lines in one call.",
             {
                 "document": DOCUMENT_PROP,
                 "top": {"type": "string"},

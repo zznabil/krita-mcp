@@ -14,6 +14,7 @@ from . import imaging
 from .compat import QColor, QFont, QFontMetricsF, QImage, QPainter, QRect, QRectF
 from .ops import (
     OpError,
+    NO_START,
     _abspath,
     _arg,
     _as_bool,
@@ -155,8 +156,9 @@ def _wrap(text, width, size, bold=False, max_lines=None):
                 line = ""
             for char in word:
                 if line and measure(line + char) > width:
-                    lines.append(line)
-                    line = ""
+                    carry = len(line) > 1 and char in NO_START
+                    lines.append(line[:-1] if carry else line)
+                    line = line[-1] if carry else ""
                 line += char
         lines.append(line)
         if max_lines is not None and len(lines) > max_lines:
@@ -493,7 +495,8 @@ def _when(value, key):
 
 def _one_kind(kinds):
     if len(kinds) > 1:
-        raise OpError("Do not mix dates and plain numbers on one axis.")
+        raise OpError("Do not mix dates and plain numbers on one axis; write "
+                      "years as strings, e.g. \"1971\".")
 
 
 def _horizontal(events, width, unit, proportional):

@@ -33,6 +33,7 @@ def _load(name, path):
 
 mcp_server = _load("krita_schema_mcp_server", HERE / "mcp_server.py")
 validate = mcp_server.validate_arguments
+toolset = mcp_server.toolset
 
 
 def schema_of(tool_name):
@@ -401,7 +402,7 @@ class CallToolTest(unittest.TestCase):
 
     def test_invalid_arguments_never_reach_the_bridge(self):
         with self.assertRaises(mcp_server.BridgeError) as caught:
-            mcp_server.call_tool("create_layer", {"bogus": 1})
+            mcp_server.call_action("create_layer", {"bogus": 1})
         self.assertEqual(caught.exception.kind, "invalid_arguments")
         message = str(caught.exception)
         self.assertIn("create_layer", message)
@@ -412,7 +413,7 @@ class CallToolTest(unittest.TestCase):
 
     def test_every_error_is_on_its_own_line(self):
         with self.assertRaises(mcp_server.BridgeError) as caught:
-            mcp_server.call_tool("create_document", {})
+            mcp_server.call_action("create_document", {})
         lines = [l for l in str(caught.exception).splitlines()
                  if l.startswith("- ")]
         self.assertEqual(len(lines), 2)
@@ -420,24 +421,24 @@ class CallToolTest(unittest.TestCase):
 
     def test_wrong_type_is_refused(self):
         with self.assertRaises(mcp_server.BridgeError) as caught:
-            mcp_server.call_tool("get_pixel", {"x": True, "y": 1})
+            mcp_server.call_action("get_pixel", {"x": True, "y": 1})
         self.assertEqual(caught.exception.kind, "invalid_arguments")
         self.bridge.assert_not_called()
 
     def test_non_object_arguments_are_refused(self):
         with self.assertRaises(mcp_server.BridgeError) as caught:
-            mcp_server.call_tool("status", ["x"])
+            mcp_server.call_action("status", ["x"])
         self.assertEqual(caught.exception.kind, "invalid_arguments")
         self.bridge.assert_not_called()
 
     def test_valid_call_reaches_the_bridge_unchanged(self):
-        mcp_server.call_tool("create_layer", {"name": "A", "index": 2})
+        mcp_server.call_action("create_layer", {"name": "A", "index": 2})
         self.bridge.assert_called_once_with("create_layer",
                                             {"name": "A", "index": 2})
 
     def test_missing_or_null_arguments_still_work(self):
-        mcp_server.call_tool("status", None)
-        mcp_server.call_tool("self_test", {})
+        mcp_server.call_action("status", None)
+        mcp_server.call_action("self_test", {})
         self.assertEqual([c.args for c in self.bridge.call_args_list],
                          [("status", {}), ("self_test", {})])
 
@@ -445,15 +446,15 @@ class CallToolTest(unittest.TestCase):
         # `action` is popped by the transform; validation must run first, so
         # a bad action is caught by the enum and an accepted one is mapped.
         with self.assertRaises(mcp_server.BridgeError) as caught:
-            mcp_server.call_tool("transform_image", {"action": "teleport"})
+            mcp_server.call_action("transform_image", {"action": "teleport"})
         self.assertEqual(caught.exception.kind, "invalid_arguments")
         self.bridge.assert_not_called()
-        mcp_server.call_tool("transform_image", {"action": "flatten"})
+        mcp_server.call_action("transform_image", {"action": "flatten"})
         self.bridge.assert_called_once_with("flatten_image", {})
 
     def test_run_python_without_code_never_runs(self):
         with self.assertRaises(mcp_server.BridgeError) as caught:
-            mcp_server.call_tool("run_python", {"cod": "1"})
+            mcp_server.call_action("run_python", {"cod": "1"})
         self.assertEqual(caught.exception.kind, "invalid_arguments")
         self.assertIn("missing required property 'code'",
                       str(caught.exception))
@@ -462,7 +463,8 @@ class CallToolTest(unittest.TestCase):
     def test_server_reports_it_as_a_tool_error_not_a_protocol_error(self):
         reply = mcp_server.Server().handle({
             "jsonrpc": "2.0", "id": 7, "method": "tools/call",
-            "params": {"name": "create_layer", "arguments": {"bogus": 1}}})
+            "params": {"name": "layer", "arguments": {
+                "action": "create_layer", "args": {"bogus": 1}}}})
         self.assertNotIn("error", reply)
         result = reply["result"]
         self.assertIs(result["isError"], True)
@@ -483,28 +485,28 @@ class OptionalNullTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def test_optional_null_is_accepted_and_not_forwarded(self):
-        mcp_server.call_tool("create_layer", {
+        mcp_server.call_action("create_layer", {
             "document": None, "name": "A", "parent": None, "index": None,
             "opacity": None, "visible": None})
         self.bridge.assert_called_once_with("create_layer", {"name": "A"})
 
     def test_required_null_is_rejected(self):
         with self.assertRaises(mcp_server.BridgeError) as caught:
-            mcp_server.call_tool("create_document",
+            mcp_server.call_action("create_document",
                                  {"width": None, "height": 3})
         self.assertEqual(caught.exception.kind, "invalid_arguments")
         self.assertIn("arguments.width", str(caught.exception))
         self.bridge.assert_not_called()
 
     def test_nulls_are_dropped_inside_nested_objects(self):
-        mcp_server.call_tool("get_image", {
+        mcp_server.call_action("get_image", {
             "layer": None,
             "region": {"x": None, "y": 2, "width": 3, "height": 4}})
         self.bridge.assert_called_once_with(
             "get_image", {"region": {"y": 2, "width": 3, "height": 4}})
 
     def test_nulls_are_dropped_inside_array_items(self):
-        mcp_server.call_tool("draw", {"layer": None, "commands": [
+        mcp_server.call_action("draw", {"layer": None, "commands": [
             {"type": "fill_rect", "x": 0, "y": 0, "w": 1, "h": 1,
              "color": "#fff", "fill": None, "stroke_width": None}]})
         self.bridge.assert_called_once_with("draw", {"commands": [
@@ -513,27 +515,27 @@ class OptionalNullTest(unittest.TestCase):
 
     def test_required_null_inside_a_nested_object_is_rejected(self):
         with self.assertRaises(mcp_server.BridgeError) as caught:
-            mcp_server.call_tool("get_image", {
+            mcp_server.call_action("get_image", {
                 "region": {"width": None, "height": 4}})
         self.assertIn("arguments.region.width", str(caught.exception))
         with self.assertRaises(mcp_server.BridgeError) as caught:
-            mcp_server.call_tool("draw", {"commands": [{"type": None}]})
+            mcp_server.call_action("draw", {"commands": [{"type": None}]})
         self.assertIn("arguments.commands[0].type", str(caught.exception))
         self.bridge.assert_not_called()
 
     def test_null_under_an_undeclared_name_is_still_reported(self):
         with self.assertRaises(mcp_server.BridgeError) as caught:
-            mcp_server.call_tool("create_layer", {"nmae": None})
+            mcp_server.call_action("create_layer", {"nmae": None})
         self.assertIn("arguments.nmae", str(caught.exception))
         self.bridge.assert_not_called()
 
     def test_a_wrong_type_is_not_mistaken_for_null(self):
         with self.assertRaises(mcp_server.BridgeError):
-            mcp_server.call_tool("create_layer", {"name": 0})
+            mcp_server.call_action("create_layer", {"name": 0})
         self.bridge.assert_not_called()
 
     def test_schemaless_objects_keep_their_nulls(self):
-        mcp_server.call_tool("apply_filter", {
+        mcp_server.call_action("apply_filter", {
             "filter": "blur", "settings": {"halfWidth": None}})
         self.bridge.assert_called_once_with(
             "apply_filter", {"filter": "blur",
@@ -541,14 +543,81 @@ class OptionalNullTest(unittest.TestCase):
 
     def test_callers_dict_is_not_modified(self):
         arguments = {"name": "A", "index": None}
-        mcp_server.call_tool("create_layer", arguments)
+        mcp_server.call_action("create_layer", arguments)
         self.assertEqual(arguments, {"name": "A", "index": None})
 
     def test_transformed_tool_drops_nulls_too(self):
-        mcp_server.call_tool("list_capabilities",
+        mcp_server.call_action("list_capabilities",
                              {"kind": "blending_modes",
                               "include_parameters": None})
         self.bridge.assert_called_once_with("list_blending_modes", {})
+
+
+class GroupedToolTest(unittest.TestCase):
+    """The public tools: actions grouped behind `action` + `args`."""
+
+    def setUp(self):
+        patcher = mock.patch.object(mcp_server.BRIDGE, "call",
+                                    return_value={"ok": True})
+        self.bridge = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def refused(self, name, arguments, kind, *needles):
+        with self.assertRaises(mcp_server.BridgeError) as caught:
+            mcp_server.call_tool(name, arguments)
+        self.assertEqual(caught.exception.kind, kind)
+        for needle in needles:
+            self.assertIn(needle, str(caught.exception))
+        self.bridge.assert_not_called()
+
+    def test_every_action_is_in_exactly_one_tool(self):
+        listed = [a for _, actions in toolset.GROUPS.values() for a in actions]
+        listed.append(toolset.SOLO)
+        self.assertEqual(sorted(listed), sorted(mcp_server.TOOLS_BY_NAME))
+        self.assertLess(len(mcp_server.public_tools()), 20)
+
+    def test_args_reach_the_action(self):
+        for arguments in (
+            {"action": "create_layer", "args": {"name": "A", "index": None}},
+            {"action": "create_layer", "args": '{"name": "A"}'},
+            {"action": "create_layer", "name": "A"},
+        ):
+            with self.subTest(arguments=arguments):
+                self.bridge.reset_mock()
+                mcp_server.call_tool("layer", arguments)
+                self.bridge.assert_called_once_with("create_layer", {"name": "A"})
+
+    def test_an_actions_own_action_parameter_goes_in_args(self):
+        mcp_server.call_tool("document", {
+            "action": "transform_image", "args": {"action": "flatten"}})
+        self.bridge.assert_called_once_with("flatten_image", {})
+
+    def test_run_python_takes_its_arguments_directly(self):
+        mcp_server.call_tool("run_python", {"code": "result = 1"})
+        self.bridge.assert_called_once_with("run_python", {"code": "result = 1"})
+
+    def test_mistakes_say_where_to_go(self):
+        self.refused("add_table", {}, "unknown_tool", "'chart'")
+        self.refused("nope", {}, "unknown_tool", "select_transform")
+        self.refused("layer", {"action": "add_table"}, "invalid_arguments",
+                     "'chart'")
+        self.refused("layer", {}, "invalid_arguments", "create_layer")
+        self.refused("layer", {"action": "create_layer", "args": "[1]"},
+                     "invalid_arguments", "object")
+        self.refused("layer", {"action": "create_layer", "name": "A",
+                               "args": {"name": "B"}},
+                     "invalid_arguments", "name")
+
+    def test_bad_args_come_back_with_the_actions_schema(self):
+        with self.assertRaises(mcp_server.BridgeError) as caught:
+            mcp_server.call_tool("layer", {"action": "delete_layer", "args": {}})
+        self.assertIn('"required":["layer"]', caught.exception.detail)
+
+    def test_help_gives_the_full_schema_without_calling_krita(self):
+        text = mcp_server.call_tool("chart", {
+            "action": "help", "args": {"action": "add_qr_code"}})[0]["text"]
+        self.assertIn('"error_correction"', text)
+        self.bridge.assert_not_called()
 
 
 if __name__ == "__main__":

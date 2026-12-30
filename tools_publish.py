@@ -15,11 +15,13 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
              "Export each visible top-level layer or group (or the listed "
              "layers) to its own PNG in a folder, trimmed to its content on "
              "the canvas. scales [1,2] also writes name@2x.png (vector layers "
-             "are re-rendered, raster ones resampled). RGBA/U8 only. The "
+             "are re-rendered, raster ones resampled; nearest=true keeps "
+             "pixel art hard-edged). RGBA/U8 only. The "
              "document is not changed.",
              {"document": DOCUMENT_PROP, "folder": string,
               "layers": {"type": "array", "items": string},
-              "scales": numbers, "overwrite": overwrite},
+              "scales": numbers, "nearest": {"type": "boolean"},
+              "overwrite": overwrite},
              required=["folder"]),
         tool("export_pdf",
              "Write the merged image to a one-page PDF at an exact trim size. "

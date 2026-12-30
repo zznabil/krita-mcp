@@ -16,6 +16,7 @@ import base64
 import gc
 import io
 import os
+import re
 import sys
 import time
 import traceback
@@ -46,7 +47,7 @@ from .compat import (
 from . import imaging
 from .imaging import ImagingError, parse_color
 
-PLUGIN_VERSION = "1.4.0"
+PLUGIN_VERSION = "2.0.0"
 
 OPS = {}
 
@@ -139,7 +140,60 @@ def _as_bool(value, key):
 def _abspath(path, key="path"):
     if not isinstance(path, str) or not path.strip():
         raise OpError("{0} must be a non-empty file path".format(key))
-    return os.path.abspath(os.path.expanduser(path.strip()))
+    full = os.path.expanduser(path.strip())
+    if not os.path.isabs(full):  # Krita's working directory is nowhere useful
+        raise OpError("{0} must be an absolute path, got {1!r}".format(key, path))
+    return os.path.abspath(full)
+
+
+_NUMERIC = re.compile(r"^\s*-?[\d.]+(?:[;,\s]+-?[\d.]+)*[;,\s]*$")
+
+
+def _check_setting(name, key, old, value):
+    """Krita silently ignores a word where a filter wants numbers."""
+    if isinstance(old, bool) or not isinstance(value, str):
+        return
+    numeric = isinstance(old, (int, float)) or (
+        isinstance(old, str) and _NUMERIC.match(old))
+    if numeric and not _NUMERIC.match(value):
+        raise OpError("Filter {0!r} parameter {1!r} takes numbers, got {2!r}."
+                      .format(name, key, value))
+
+
+# Characters that must not start a wrapped line (Japanese and Chinese kinsoku).
+NO_START = frozenset("、。，．！？!?,.)」』）】〕ーっゃゅょぁぃぅぇぉッャュョァィゥェォ…々・：；")
+
+
+def _add_to_vector(doc, name, svg):
+    """Add SVG to the top-level vector layer `name`, making it if missing.
+    Returns (node, new shapes), or (None, []) when Krita parsed nothing."""
+    root = doc.rootNode()
+    node = next((n for n in root.childNodes()
+                 if n.name() == name and n.type() == "vectorlayer"
+                 and n.visible() and not n.locked()), None)
+    made = node is None
+    if made:
+        node = doc.createVectorLayer(name)
+        root.addChildNode(node, None)
+    top = max([s.zIndex() for s in node.shapes()], default=-1)
+    added = sorted(node.addShapesFromSvg(svg), key=lambda s: s.zIndex())
+    if not added:
+        if made:
+            node.remove()
+        return None, []
+    for offset, shape in enumerate(added, start=1):
+        shape.setZIndex(top + offset)
+        shape.update()
+    return node, added
+
+
+def _hide_layers(doc, name):
+    """Hide earlier top-level layers called `name`; returns their names."""
+    old = [n for n in doc.rootNode().childNodes()
+           if n.name() == name and n.visible()]
+    for node in old:
+        node.setVisible(False)
+    return [n.name() for n in old]
 
 
 def _guard_overwrite(target, params, own=None):
@@ -237,8 +291,8 @@ def _document_labels(docs):
 
 def _document_index(doc):
     for i, other in enumerate(_documents()):
-        # libkis hands out fresh wrappers, so compare identity by file/name.
-        if other.fileName() == doc.fileName() and other.name() == doc.name():
+        # Wrappers differ, but == compares the documents; names can repeat.
+        if other == doc:
             return i
     return -1
 
@@ -246,7 +300,7 @@ def _document_index(doc):
 def _doc_summary(doc):
     return {
         "index": _document_index(doc),
-        "name": doc.name(),
+        "name": doc.name() or os.path.basename(doc.fileName()),
         "file_name": doc.fileName() or None,
         "width": doc.width(),
         "height": doc.height(),
@@ -264,7 +318,8 @@ def _doc_summary(doc):
 
 def _children(node):
     """Children in docker order: topmost first."""
-    return list(reversed(list(node.childNodes())))
+    return [n for n in reversed(list(node.childNodes()))
+            if n.name() != "decorations-wrapper-layer"]  # Krita's own
 
 
 def _node_uuid(node):
@@ -281,7 +336,7 @@ def _node_uuid(node):
 
 def _insert_node(parent, child, ui_index):
     """Insert ``child`` so it lands at docker position ``ui_index`` (0 = top)."""
-    siblings = list(parent.childNodes())  # bottom-first, libkis order
+    siblings = list(reversed(_children(parent)))  # bottom-first, libkis order
     count = len(siblings)
     ui_index = max(0, min(count, ui_index))
     below_pos = count - ui_index - 1
@@ -314,6 +369,10 @@ def _node_entry(node, path, index_path, index, active_uuid, active_name):
     }
     if uuid:
         entry["uuid"] = uuid
+    if node.inheritAlpha():
+        entry["inherit_alpha"] = True
+    if node.alphaLocked():
+        entry["alpha_locked"] = True
     try:
         bounds = node.bounds()
         entry["bounds"] = {
@@ -529,7 +588,8 @@ def _settle_after_close(budget=0.6):
 def _describe(doc, node):
     return {
         "document": _doc_summary(doc),
-        "layer": _node_entry(node, node.name(), "", -1, _node_uuid(node), None),
+        "layer": _find_in_tree(layer_tree(doc), node)
+        or _node_entry(node, node.name(), "", -1, _node_uuid(node), None),
     }
 
 
@@ -727,8 +787,12 @@ def op_save_document(params):
             "Krita reported a failure saving to {0}. Check the extension is a "
             "format Krita can write (.kra, .png, .jpg, .tif, .psd, ...) and "
             "that the path is writable.".format(target))
-    return {"saved": True, "path": target, "created_directory": created,
-            "document": _doc_summary(doc)}
+    result = {"saved": True, "path": target, "created_directory": created,
+              "document": _doc_summary(doc)}
+    if not target.lower().endswith((".kra", ".psd", ".ora")):
+        result["note"] = ("This format keeps no vector or editable layers; save "
+                          "a .kra too to keep editing.")
+    return result
 
 
 @op("export_document", timeout=180.0, mutates=False)
@@ -760,9 +824,14 @@ def op_export_document(params):
         raise OpError(
             "Export to {0} failed. Krita infers the format from the file "
             "extension; make sure it is one Krita can write.".format(target))
-    return {"exported": True, "path": target,
-            "bytes": os.path.getsize(target),
-            "created_directory": created}
+    result = {"exported": True, "path": target,
+              "bytes": os.path.getsize(target),
+              "created_directory": created}
+    if any(n.animated() for _p, _i, n in
+           _flatten_tree(doc.rootNode(), "", "", [])):
+        result["note"] = ("Animated document: only frame {0} was written; use "
+                          "export_frames for the rest.".format(doc.currentTime()))
+    return result
 
 
 @op("close_document", timeout=60.0, mutates=True)
@@ -1059,6 +1128,12 @@ def _apply_layer_properties(node, params):
     if "locked" in params and params["locked"] is not None:
         node.setLocked(_as_bool(params["locked"], "locked"))
         changed.append("locked")
+    if params.get("inherit_alpha") is not None:
+        node.setInheritAlpha(_as_bool(params["inherit_alpha"], "inherit_alpha"))
+        changed.append("inherit_alpha")
+    if params.get("alpha_locked") is not None:
+        node.setAlphaLocked(_as_bool(params["alpha_locked"], "alpha_locked"))
+        changed.append("alpha_locked")
     if "new_name" in params and params["new_name"]:
         node.setName(str(params["new_name"]))
         changed.append("name")
@@ -1097,6 +1172,11 @@ def op_delete_layer(params):
     node = resolve_node(doc, _req(params, "layer"))
     if len(_flatten_tree(doc.rootNode(), "", "", [])) <= 1:
         raise OpError("A document must keep at least one layer.")
+    inside = [n for _path, _index, n in _flatten_tree(node, "", "", [])]
+    locked = next((n for n in [node] + inside if n.locked()), None)
+    if locked is not None:
+        raise OpError("Layer {0!r} is locked; unlock it with set_layer first."
+                      .format(locked.name()))
     name = node.name()
     node.remove()
     _refresh(doc)
@@ -1142,10 +1222,12 @@ def op_move_layer(params):
             raise OpError("parent {0!r} is a {1}; only group layers can hold "
                           "children.".format(parent_ref, target_parent.type()))
 
-    # Refuse to move a group into its own subtree, which would detach the tree.
-    descendants = {_node_uuid(n) for _p, _i, n in _flatten_tree(node, "", "", [])}
-    if _node_uuid(target_parent) in descendants:
-        raise OpError("Cannot move {0!r} into one of its own children.".format(name))
+    # Refuse to move a group into itself or its own subtree: that detaches the
+    # tree and hangs Krita.
+    subtree = {_node_uuid(n) for _p, _i, n in _flatten_tree(node, "", "", [])}
+    subtree.add(_node_uuid(node))
+    if _node_uuid(target_parent) in subtree:
+        raise OpError("Cannot move {0!r} into itself or its own children.".format(name))
 
     index = params.get("index")
     ui_index = 0 if index is None else _as_int(index, "index")
@@ -1247,6 +1329,33 @@ def _shapes(node):
     return sorted(members, key=lambda shape: shape.zIndex())
 
 
+def _check_on_canvas(doc, x, y, w, h, name):
+    """Refuse a box that is mostly off the canvas; full bleed is fine."""
+    wide = min(x + w, doc.width()) - max(x, 0)
+    high = min(y + h, doc.height()) - max(y, 0)
+    if max(wide, 0) * max(high, 0) < min(w * h, doc.width() * doc.height()) / 2:
+        raise OpError("{0} is mostly off the {1}x{2} canvas".format(
+            name, doc.width(), doc.height()))
+
+
+def _layer_to_write(doc, ref):
+    """(node, None, None), or (None, parent, name) for a layer to create.
+
+    A plain unknown name, or one inside an existing group, means "make it".
+    """
+    try:
+        return resolve_node(doc, ref), None, None
+    except OpError as exc:
+        parent, _slash, name = str(ref).rpartition("/")
+        if (exc.kind != "not_found" or not name or name[:1] == "#"
+                or str(ref).startswith("uuid:")):
+            raise
+        group = resolve_node(doc, parent) if parent else doc.rootNode()
+        if parent and group.type() != "grouplayer":
+            raise
+        return None, group, name
+
+
 def _vector_layer(doc, ref):
     node = resolve_node(doc, ref)
     if node.type() != "vectorlayer":
@@ -1314,32 +1423,25 @@ def op_add_svg(params):
     svg = str(_req(params, "svg"))
     ref = params.get("layer")
 
-    node = None
+    node, parent, name = None, doc.rootNode(), "Vector"
     if ref:
-        try:
-            node = resolve_node(doc, ref)
-        except OpError as exc:
-            # A plain unknown name means "make that layer"; a path does not.
-            if (
-                exc.kind != "not_found"
-                or "/" in ref
-                or ref[:1] == "#"
-                or ref.startswith("uuid:")
-            ):
-                raise
+        node, parent, name = _layer_to_write(doc, ref)
     else:
         active = doc.activeNode()
         if active is not None and active.type() == "vectorlayer":
             node = active
     if node is None:
-        node = doc.createVectorLayer(str(ref or "Vector"))
-        doc.rootNode().addChildNode(node, None)
+        node = doc.createVectorLayer(name)
+        parent.addChildNode(node, None)
     elif node.type() != "vectorlayer":
         raise OpError(
             "Layer {0!r} is a {1}, not a vector layer.".format(node.name(), node.type())
         )
 
     top = max([s.zIndex() for s in node.shapes()], default=-1)
+    if "font-family" not in svg and "font:" not in svg:
+        # Krita's fallback is a thin monospace-like face; match add_text.
+        svg = re.sub(r"<text\b", '<text font-family="Arial"', svg)
     added = node.addShapesFromSvg(svg)
     if not added:
         raise OpError("Krita parsed no shapes from that SVG.")
@@ -1398,14 +1500,17 @@ def op_edit_text(params):
 
     if not edits:
         raise OpError(
-            "No single text run contains {0!r}. See list_shapes for the text "
-            "on this layer.".format(find),
+            "No single text run contains {0!r}. A phrase that wraps is split "
+            "into runs, so replace one line at a time; see list_shapes."
+            .format(find),
             kind="not_found",
         )
 
+    taller = []
     for position, svg, _hits in edits:
         shape = shapes[position]
         name = shape.name()
+        before = shape.boundingBox().height()
         added = node.addShapesFromSvg(svg)
         if not added:
             raise OpError(
@@ -1417,17 +1522,22 @@ def op_edit_text(params):
         if name:
             added[0].setName(name)
         shapes[position] = added[0]
+        if added[0].boundingBox().height() > before * 1.3:
+            taller.append(name)
     # Adding a shape renumbers its neighbours, so restate the whole order.
     for z_index, shape in enumerate(shapes):
         shape.setZIndex(z_index)
         shape.update()
     doc.setModified(True)
     _repaint(doc)
-    return {
+    result = {
         "layer": node.name(),
         "replaced": sum(e[2] for e in edits),
         "shapes": _shape_list(doc, node),
     }
+    if taller:  # most likely wrapped onto more lines: check the layout
+        result["grew_taller"] = taller
+    return result
 
 
 @op("remove_shapes", timeout=60.0, mutates=True)
@@ -1619,17 +1729,20 @@ def _prepare(cmd, index):
         w = cmd_.get("w", cmd_.get("width"))
         h = cmd_.get("h", cmd_.get("height"))
         if w is None or h is None:
+            hint = ("" if kind in ("clear", "image") or "gradient" in kind
+                    else " Use `stroke_width` for the outline thickness.")
             raise OpError(
                 "commands[{0}] ({1}) needs `w` and `h` (or `width` and "
-                "`height`). Use `stroke_width` for the outline thickness."
-                .format(index, kind))
+                "`height`).{2}".format(index, kind, hint))
         return _as_float(w, "w"), _as_float(h, "h")
 
     if kind in ("rect", "rectangle", "fill_rect", "clear", "ellipse", "circle",
                 "linear_gradient", "radial_gradient", "image"):
         x = _as_float(cmd.get("x", 0), "x")
         y = _as_float(cmd.get("y", 0), "y")
-        if kind == "circle":
+        if kind == "circle" or (
+                kind == "radial_gradient" and "radius" in cmd
+                and cmd.get("w", cmd.get("width")) is None):
             radius = _as_float(_req(cmd, "radius"), "radius")
             cx = _as_float(cmd.get("cx", x), "cx")
             cy = _as_float(cmd.get("cy", y), "cy")
@@ -1921,7 +2034,7 @@ def op_apply_filter(params):
             name = match[0]
         else:
             raise OpError(
-                "{0!r} is not a Krita filter. Call list_filters to see the "
+                "{0!r} is not a Krita filter. Call list_capabilities to see the "
                 "{1} available ones.".format(name, len(available)))
 
     settings = _arg(params, "settings", {})
@@ -1936,6 +2049,7 @@ def op_apply_filter(params):
                 raise OpError(
                     "Filter {0!r} has no parameter {1!r}. Its parameters are: "
                     "{2}".format(name, key, ", ".join(sorted(known)) or "(none)"))
+            _check_setting(name, key, cfg.property(key), value)
             cfg.setProperty(key, value)
             applied_settings[key] = value
         flt.setConfiguration(cfg)
@@ -2314,6 +2428,8 @@ def dispatch(name, params):
     started = time.time()
     try:
         result = handler(params)
+    except ImagingError as exc:  # a bad colour or image, not a fault
+        raise OpError(str(exc))
     finally:
         _batch_depth -= 1
         if _batch_depth <= 0:
@@ -2333,7 +2449,10 @@ def op_timeout(name, default=30.0):
 import importlib  # noqa: E402
 import sys  # noqa: E402
 
-for _name in ("ops_art", "ops_biz", "ops_diagram", "ops_layout", "ops_publish", "ops_paint", "ops_manga", "ops_studio", "ops_plan", "ops_edu", "ops_story", "ops_look", "ops_motion", "ops_trade", "ops_math"):
-    # Drop the cached module so reloading ops re-registers its operations.
+_EXTENSIONS = ("ops_art", "ops_biz", "ops_diagram", "ops_layout", "ops_publish", "ops_paint", "ops_manga", "ops_studio", "ops_plan", "ops_edu", "ops_story", "ops_look", "ops_motion", "ops_trade", "ops_math")
+# Drop every cached module before importing any, so reloading ops re-registers
+# the operations and no module picks up a stale sibling.
+for _name in _EXTENSIONS:
     sys.modules.pop("%s.%s" % (__package__, _name), None)
+for _name in _EXTENSIONS:
     importlib.import_module("." + _name, __package__)

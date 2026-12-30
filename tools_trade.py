@@ -103,7 +103,8 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
                 },
                 "rates": {
                     "type": "object",
-                    "description": "{item name: price per unit}",
+                    "description": "{item name as the takeoff lists it, such as "
+                    "'Socket outlet' or 'Cold water pipe': price per unit}",
                 },
                 "table_rect": {
                     "type": "array",

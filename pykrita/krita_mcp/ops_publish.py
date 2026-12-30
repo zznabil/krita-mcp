@@ -22,6 +22,7 @@ from .compat import (
 )
 from .imaging import parse_color
 from .ops import (
+    _layer_to_write,
     OpError,
     _abspath,
     _arg,
@@ -138,6 +139,7 @@ def op_export_slices(params):
     if not isinstance(scales, list) or not scales:
         raise OpError("scales must be a non-empty list of numbers")
     scales = sorted({_num(s, "scales", 0.1, 8) for s in scales})
+    nearest = _as_bool(_arg(params, "nearest", False), "nearest")
     if doc.colorModel() != "RGBA" or doc.colorDepth() != "U8":
         raise OpError(
             "export_slices needs an RGBA/U8 document; this one is {0}/{1}.".format(
@@ -251,7 +253,7 @@ def op_export_slices(params):
                     max(1, int(round(image.width() * scale))),
                     max(1, int(round(image.height() * scale))),
                     Qt.IgnoreAspectRatio,
-                    Qt.SmoothTransformation,
+                    Qt.FastTransformation if nearest else Qt.SmoothTransformation,
                 )
             )
         created = _ensure_parent_dir(path) or created
@@ -286,6 +288,34 @@ _PAGES = {
     "a5": (148.0, 210.0),
     "letter": (215.9, 279.4),
 }
+
+
+def _add_page_boxes(path, **boxes):
+    """Give each page TrimBox/BleedBox, which Qt cannot write, and move the
+    cross-reference offsets by what was inserted."""
+    with open(path, "rb") as handle:
+        data = handle.read()
+    extra = b"".join(
+        b"/%s [%s]\n" % (name.encode(), " ".join(map(str, box)).encode())
+        for name, box in boxes.items()
+    )
+    at = [found.end(1) for found in re.finditer(
+        rb"(?ms)^\d+ 0 obj\n(<<\n/Type /Page\n.*?)>>\nendobj", data)]
+    end = re.search(rb"startxref\s+(\d+)\s+%%EOF\s*$", data)
+    if not at or not end:
+        raise OpError("The PDF was written but its trim boxes could not be added")
+
+    def moved(offset):
+        return offset + len(extra) * sum(place < offset for place in at)
+
+    xref = int(end[1])
+    tail = re.sub(rb"(\d{10}) (\d{5}) n",
+                  lambda m: b"%010d %s n" % (moved(int(m[1])), m[2]),
+                  data[xref:end.start()])
+    body = b"".join(data[a:b] + extra for a, b in zip([0] + at, at))
+    with open(path, "wb") as handle:
+        handle.write(body + data[at[-1]:xref] + tail
+                     + b"startxref\n%d\n%%%%EOF\n" % moved(xref))
 
 
 @op("export_pdf", timeout=600.0)
@@ -411,6 +441,13 @@ def op_export_pdf(params):
         painter.end()
 
     points = lambda mm: round(mm * 72 / 25.4, 3)
+    _add_page_boxes(
+        target,
+        TrimBox=[points(edge), points(edge),
+                 points(edge + trim_w), points(edge + trim_h)],
+        BleedBox=[points(edge - bleed), points(edge - bleed),
+                  points(edge + trim_w + bleed), points(edge + trim_h + bleed)],
+    )
     return {
         "path": target,
         "bytes": os.path.getsize(target),
@@ -479,17 +516,7 @@ def op_add_text(params):
         )
 
     ref = params.get("layer") or "Text"
-    node = None
-    try:
-        node = resolve_node(doc, ref)
-    except OpError as exc:
-        if (
-            exc.kind != "not_found"
-            or "/" in ref
-            or ref[:1] == "#"
-            or ref.startswith("uuid:")
-        ):
-            raise
+    node, parent, new_name = _layer_to_write(doc, ref)
     if node is not None:
         if node.type() != "vectorlayer":
             raise OpError(
@@ -542,8 +569,8 @@ def op_add_text(params):
 
     made = node is None
     if made:
-        node = doc.createVectorLayer(ref)
-        doc.rootNode().addChildNode(node, None)
+        node = doc.createVectorLayer(new_name)
+        parent.addChildNode(node, None)
     top = max([s.zIndex() for s in node.shapes()], default=-1)
     added = node.addShapesFromSvg(svg)
     if not added:

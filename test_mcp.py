@@ -23,6 +23,8 @@ import tempfile
 import threading
 import time
 
+import toolset
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER = os.path.join(HERE, "mcp_server.py")
 PROTOCOL = "2025-06-18"
@@ -56,6 +58,14 @@ def section(title):
     if UNTIL and title == UNTIL:
         raise StopTest(title)
     print("\n=== {0} ===".format(title))
+
+
+def public(name, arguments=None):
+    """The public tools/call (tool, arguments) for one action."""
+    group = toolset.OWNER.get(name)
+    if group is None:  # run_python, or a name no tool has
+        return name, arguments or {}
+    return group, {"action": name, "args": arguments or {}}
 
 
 class Client:
@@ -122,8 +132,9 @@ class Client:
                 return message
 
     def call(self, name, arguments=None, timeout=120.0):
+        tool, arguments = public(name, arguments)
         reply = self.request("tools/call",
-                             {"name": name, "arguments": arguments or {}},
+                             {"name": tool, "arguments": arguments},
                              timeout=timeout)
         return reply.get("result", reply)
 
@@ -197,7 +208,9 @@ def main():
 
         reply = client.request("tools/list", {}, timeout=15)
         tools = reply.get("result", {}).get("tools", [])
-        check("tools/list returns tools", len(tools) >= 20, str(len(tools)))
+        check("tools/list returns the grouped tools, under 20",
+              [t["name"] for t in tools] == [*toolset.GROUPS, toolset.SOLO]
+              and len(tools) < 20, str([t["name"] for t in tools]))
         check("every tool has a schema",
               all(t.get("inputSchema", {}).get("type") == "object" for t in tools))
         check("no private keys leak",
@@ -302,6 +315,12 @@ def main():
         check("layer reparented into group",
               "Group/Art copy" in _paths(info["layers"]),
               str(_paths(info["layers"])))
+
+        result = client.call("move_layer", {"document": doc_name,
+                                            "layer": "Group", "parent": "Group"})
+        check("group moved into itself is refused",
+              result.get("isError") is True and "into itself" in str(result),
+              str(result)[:300])
 
         client.ok("delete_layer", {"document": doc_name,
                                    "layer": "Group/Art copy"})

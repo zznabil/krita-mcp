@@ -7,10 +7,12 @@ import ast
 import csv as csvlib
 import math
 import operator
+import re
 import statistics
 from xml.sax.saxutils import escape
 
-from .ops import OpError, _repaint, _wrap_svg, op, resolve_document
+from .imaging import parse_color
+from .ops import OpError, _check_on_canvas, _hide_layers, _repaint, _wrap_svg, op, resolve_document
 from .ops_layout import _text_size
 
 # Okabe and Ito's colour-blind safe set.
@@ -29,13 +31,22 @@ _DASHES = ("", "8 4", "2 3", "10 3 2 3")
 _KINDS = ("bar", "line", "pie", "scatter", "histogram", "box")
 
 
+_GROUPED = re.compile(r"[+-]?\d{1,3}(,\d{3})+(\.\d*)?")
+
+
+def _plain(text):
+    """`text` without its thousands separators; "1,5" stays unreadable."""
+    text = str(text).strip()
+    return text.replace(",", "") if _GROUPED.fullmatch(text) else text
+
+
 def _number(value, name):
     try:
-        number = float(str(value).replace(",", "").strip())
+        number = float(_plain(value))
     except (TypeError, ValueError):
         raise OpError("{0}: {1!r} is not a number".format(name, value))
     if not math.isfinite(number) or abs(number) > 1e15:
-        raise OpError("{0} is out of range".format(name))
+        raise OpError("{0} is out of range (at most 1e15)".format(name))
     return number
 
 
@@ -49,7 +60,7 @@ def _numbers(values, name, limit=5000):
 
 def _is_number(text):
     try:
-        return math.isfinite(float(text.replace(",", "").strip()))
+        return math.isfinite(float(_plain(text)))
     except ValueError:
         return False
 
@@ -58,8 +69,17 @@ def read_csv(path, limit=5000):
     """(header, rows) of a CSV file; short rows are padded."""
     try:
         with open(str(path), newline="", encoding="utf-8-sig") as handle:
+            head = handle.readline()
+            handle.seek(0)
+            # Spreadsheets in decimal-comma locales separate with ";".
+            delimiter = next(
+                (d for d in ";\t" if d in head and "," not in head), ",")
             rows = []
-            for row in csvlib.reader(handle):
+            for row in csvlib.reader(handle, delimiter=delimiter):
+                if delimiter == ";":
+                    row = [c.replace(",", ".")
+                           if re.fullmatch(r"\s*[+-]?\d+,\d+\s*", c) else c
+                           for c in row]
                 if any(cell.strip() for cell in row):
                     rows.append(row)
                 if len(rows) > limit + 1:
@@ -82,6 +102,7 @@ def _box(doc, params):
     x, y, w, h = [_number(v, "rect") for v in rect]
     if w < 40 or h < 40:
         raise OpError("rect must be at least 40 pixels wide and high")
+    _check_on_canvas(doc, x, y, w, h, "rect")
     return x, y, w, h
 
 
@@ -92,6 +113,15 @@ class _Svg:
         self.doc = doc
         self.k = 72.0 / doc.xRes()
         self.body = []
+        self.ink = "#000000"  # default text colour
+        self.truncated = []
+
+    def fit(self, text, size, width):
+        """`text` shortened to `width`, remembering what had to be cut."""
+        shown = _fit(text, size, width)
+        if shown != str(text).replace("\n", " "):
+            self.truncated.append(str(text))
+        return shown
 
     def rect(self, x, y, w, h, fill, stroke="none", width=1.0):
         self.body.append(
@@ -133,7 +163,7 @@ class _Svg:
         )
 
     def text(
-        self, x, y, value, size, anchor="middle", fill="#000000", bold=False, rotate=0.0
+        self, x, y, value, size, anchor="middle", fill=None, bold=False, rotate=0.0
     ):
         """`y` is the baseline."""
         place = 'x="%.2f" y="%.2f"' % (x * self.k, y * self.k)
@@ -151,12 +181,17 @@ class _Svg:
                 size * self.k,
                 anchor,
                 "bold" if bold else "normal",
-                fill,
+                fill or self.ink,
                 escape(str(value)),
             )
         )
 
     def layer(self, name):
+        taken = {n.name() for n in self.doc.rootNode().childNodes() if n.visible()}
+        base, number = name, 1
+        while name in taken:
+            number += 1
+            name = "{0} {1}".format(base, number)
         node = self.doc.createVectorLayer(name)
         self.doc.rootNode().addChildNode(node, None)
         added = node.addShapesFromSvg(_wrap_svg(self.doc, "".join(self.body)))
@@ -190,10 +225,10 @@ def _ticks(low, high, count=5):
 
 
 def _label(value):
-    return "{0:,.10g}".format(round(value, 6))
+    return "{0:,.10g}".format(round(value, 12))
 
 
-def _chart_data(params, kind):
+def _chart_data(params, kind, skipped):
     """(labels, [(name, values)]) or, for scatter, (None, [(name, points)])."""
     if params.get("csv"):
         header, rows = read_csv(params["csv"])
@@ -225,13 +260,28 @@ def _chart_data(params, kind):
             picked = [
                 i for i in numeric if kind in ("scatter", "histogram", "box") or i != 0
             ]
+        # A column left out for one stray cell must not vanish silently.
+        for i in range(len(header)):
+            filled = [r[i] for r in rows if r[i].strip()]
+            bad = [c for c in filled if not _is_number(c)]
+            if (bad and len(bad) * 2 <= len(filled) and i not in picked
+                    and not params.get("columns")):
+                skipped.append({"column": header[i], "not_a_number": bad[0]})
         if not picked:
-            raise OpError("The CSV has no numeric columns to plot")
+            bad = next(((header[i], r[i]) for i in range(len(header)) if i or
+                        len(header) == 1 for r in rows
+                        if r[i].strip() and not _is_number(r[i])), None)
+            raise OpError("The CSV has no numeric columns to plot" + (
+                "; {0}: {1!r} is not a number (use a dot for decimals)"
+                .format(*bad) if bad else ""))
 
         def cells(i):
             return [_number(r[i], header[i]) for r in rows if r[i].strip()]
 
         if kind == "scatter":
+            if params.get("label_column") is not None:
+                x = column(params["label_column"])
+                picked = [x] + [i for i in picked if i != x]
             if len(picked) < 2:
                 raise OpError("A scatter chart needs two numeric columns")
             x = picked[0]
@@ -255,7 +305,10 @@ def _chart_data(params, kind):
         return (
             [r[label] for r in rows],
             [
-                (header[i], [_number(r[i] or 0, header[i]) for r in rows])
+                (header[i], [
+                    _number(r[i], header[i]) if r[i].strip() else None
+                    for r in rows
+                ])
                 for i in picked
             ],
         )
@@ -314,16 +367,30 @@ def _summary(values):
     }
 
 
+def _notes(result, svg, skipped):
+    if skipped:
+        result["skipped_columns"] = skipped
+    if svg.truncated:
+        result["truncated"] = svg.truncated[:40]
+
+
 @op("plot_chart", timeout=60, mutates=True)
 def plot_chart(params):
     doc = resolve_document(params.get("document"))
     kind = str(params.get("kind") or "bar")
     if kind not in _KINDS:
         raise OpError("kind is one of " + ", ".join(_KINDS))
-    labels, series = _chart_data(params, kind)
+    skipped = []
+    labels, series = _chart_data(params, kind, skipped)
     x0, y0, w, h = _box(doc, params)
     svg = _Svg(doc)
     size = max(8.0, min(w, h) / 32.0)
+    if params.get("font_size") is not None:
+        size = _number(params["font_size"], "font_size")
+        if not 4 <= size <= 500:
+            raise OpError("font_size is 4 to 500 pixels")
+    if params.get("text_color"):  # white text for a dark slide
+        svg.ink = parse_color(params["text_color"]).name()
     grey = bool(params.get("greyscale"))
     colours = _GREYS if grey else _COLOURS
     result = {"kind": kind}
@@ -331,11 +398,15 @@ def plot_chart(params):
     top = y0 + size * 1.2
     title = str(params.get("title") or "")
     if title:
+        big = size * 1.5
+        # Bold runs about a tenth wider than the measure; shrink before cutting.
+        room = (w - size) / 1.1
+        big = max(size, min(big, big * room / max(1.0, _text_size(title, big)[0])))
         svg.text(
             x0 + w / 2,
             top + size,
-            _fit(title, size * 1.5, w - size),
-            size * 1.5,
+            svg.fit(title, big, room),
+            big,
             bold=True,
         )
         top += size * 2.4
@@ -346,7 +417,8 @@ def plot_chart(params):
     if kind == "pie":
         if len(series) != 1:
             raise OpError("A pie chart takes one series")
-        values = series[0][1]
+        values = [v or 0.0 for v in series[0][1]]
+        series = [(series[0][0], values)]
         if len(values) > 12 or min(values) < 0 or sum(values) <= 0:
             raise OpError("pie: 1 to 12 values, none negative, not all zero")
         legend = [
@@ -374,7 +446,7 @@ def plot_chart(params):
             svg.text(
                 x0 + w - legend_width + size * 1.5,
                 y + size * 0.85,
-                _fit(name, size, legend_width - size * 2),
+                svg.fit(name, size, legend_width - size * 2),
                 size,
                 "start",
             )
@@ -408,6 +480,7 @@ def plot_chart(params):
                 close=True,
             )
             angle += sweep
+        _notes(result, svg, skipped)
         result["layer"], result["shapes"] = svg.layer("chart")
         return result
 
@@ -433,7 +506,7 @@ def plot_chart(params):
         y_values = counts + [0]
         result.update(bins=bins, counts=counts, statistics=_summary(data))
     else:
-        y_values = [v for _n, vals in series for v in vals]
+        y_values = [v for _n, vals in series for v in vals if v is not None] or [0.0]
         if kind == "bar":
             y_values = y_values + [0.0]
 
@@ -534,13 +607,15 @@ def plot_chart(params):
                 svg.text(
                     left + step * (i + 0.5),
                     bottom + size * 1.5,
-                    _fit(name, size, step * every - size * 0.3),
+                    svg.fit(name, size, step * every - size * 0.3),
                     size,
                 )
         if kind == "bar":
             slot = step * 0.76 / len(series)
             for s, (_name, values) in enumerate(series):
                 for i, value in enumerate(values):
+                    if value is None:
+                        continue
                     a, b = py(max(value, 0)), py(min(value, 0))
                     svg.rect(
                         left + step * (i + 0.12) + slot * s,
@@ -552,16 +627,22 @@ def plot_chart(params):
         elif kind == "line":
             for s, (_name, values) in enumerate(series):
                 colour = colours[s % len(colours)]
-                points = [
-                    (left + step * (i + 0.5), py(v)) for i, v in enumerate(values)
-                ]
-                if len(points) > 1:
-                    svg.path(
-                        points,
-                        colour,
-                        max(1.5, size / 6),
-                        _DASHES[s % len(_DASHES)] if grey else "",
-                    )
+                # A missing value breaks the line instead of diving to zero.
+                runs = [[]]
+                for i, v in enumerate(values):
+                    if v is None:
+                        runs.append([])
+                    else:
+                        runs[-1].append((left + step * (i + 0.5), py(v)))
+                for run in runs:
+                    if len(run) > 1:
+                        svg.path(
+                            run,
+                            colour,
+                            max(1.5, size / 6),
+                            _DASHES[s % len(_DASHES)] if grey else "",
+                        )
+                points = [p for run in runs for p in run]
                 if len(points) <= 60:
                     for x, y in points:
                         svg.dot(x, y, max(2.0, size * 0.25), colour)
@@ -602,6 +683,7 @@ def plot_chart(params):
                 result["statistics"].append(stats)
 
     svg.path([(left, top), (left, bottom), (right, bottom)], width=max(1.0, size / 9))
+    _notes(result, svg, skipped)
     result["layer"], result["shapes"] = svg.layer("chart")
     return result
 
@@ -651,7 +733,9 @@ def compile_expression(text, variable="x"):
     try:
         tree = ast.parse(text.replace("^", "**").strip(), mode="eval").body
     except (SyntaxError, ValueError, RecursionError, MemoryError):
-        raise OpError("Cannot read expression {0!r}".format(text))
+        hint = ("unbalanced parentheses" if text.count("(") != text.count(")")
+                else "multiply with *, as in 2*x")
+        raise OpError("Cannot read expression {0!r}; {1}".format(text, hint))
 
     def build(node):
         if isinstance(node, ast.Constant) and type(node.value) in (int, float):
@@ -737,7 +821,7 @@ def plot_function(params):
         svg.text(
             x0 + w / 2,
             top + size * 0.6,
-            _fit(title, size * 1.4, w - size),
+            svg.fit(title, size * 1.4, (w - size) / 1.1),
             size * 1.4,
             bold=True,
         )
@@ -782,6 +866,14 @@ def plot_function(params):
             if a is None or b is None or abs(b - a) > (y_high - y_low):
                 flush()
                 continue
+            if abs(b - a) > (y_high - y_low) / 200:
+                # A step function: the value halfway sits on one side.
+                middle = _value(functions[i], (xs[j] + xs[j + 1]) / 2)
+                if middle is None or min(
+                    abs(middle - a), abs(middle - b)
+                ) < 0.02 * abs(b - a):
+                    flush()
+                    continue
             start, end = 0.0, 1.0
             if a != b:
                 t1, t2 = sorted(((y_low - a) / (b - a), (y_high - a) / (b - a)))
@@ -823,7 +915,7 @@ def plot_function(params):
 # --------------------------------------------------------------------------
 
 
-def draw_table(svg, rows, box, header=True, font=None, bold_last=False):
+def draw_table(svg, rows, box, header=True, font=None, bold_last=False, cut=None):
     """Draw rows of strings into box=(x, y, width, max height); returns height."""
     x0, y0, width, height = box
     columns = len(rows[0])
@@ -843,13 +935,22 @@ def draw_table(svg, rows, box, header=True, font=None, bold_last=False):
                 len(rows), height
             )
         )
-    spare = width / (natural * size)
-    widths = [(w + 1.0) * size * spare for w in widest]
-    numeric = [
-        all(_is_number(r[c].lstrip("$RM ")) for r in rows[int(header) :] if r[c])
-        and any(r[c] for r in rows[int(header) :])
-        for c in range(columns)
-    ]
+    need = [(w + 1.0) * size for w in widest]
+    if natural * size <= width:
+        widths = [n * width / (natural * size) for n in need]
+    else:  # only the widest columns give up room, so short cells survive
+        left, rest = width, columns
+        for n in sorted(need):
+            if n > left / rest:
+                break
+            left, rest = left - n, rest - 1
+        widths = [min(n, left / max(rest, 1)) for n in need]
+    blanks = ("", "-", "\u2013", "\u2014", "N/A", "n/a")
+    numeric = []
+    for c in range(columns):
+        cells = [r[c] for r in rows[int(header) :] if r[c].strip() not in blanks]
+        numeric.append(
+            bool(cells) and all(_is_number(v.lstrip("$RM ")) for v in cells))
     line = max(0.7, size / 14)
     step = size * row_factor
     svg.rect(x0, y0, width, step * len(rows), "#ffffff")  # readable over art
@@ -864,6 +965,8 @@ def draw_table(svg, rows, box, header=True, font=None, bold_last=False):
         for c, cell in enumerate(row):
             inner = widths[c] - size * 0.8
             shown = _fit(cell, size, inner)
+            if cut is not None and shown != cell:
+                cut.append({"row": r, "column": c, "text": cell})
             if numeric[c] and not (header and r == 0):
                 svg.text(
                     x + widths[c] - size * 0.45,
@@ -920,7 +1023,7 @@ def add_table(params):
         for c in range(1, columns):
             cells = [r[c] for r in data if r[c]]
             if cells and all(_is_number(v) for v in cells):
-                numbers = [float(v.replace(",", "")) for v in cells]
+                numbers = [float(_plain(v)) for v in cells]
                 places = 0 if all(v.is_integer() for v in numbers) else 2
                 line.append("{0:,.{1}f}".format(sum(numbers), places))
             else:
@@ -937,14 +1040,18 @@ def add_table(params):
         if not 4 <= font <= 500:
             raise OpError("font_size is 4 to 500 pixels")
     svg = _Svg(doc)
-    height = draw_table(svg, rows, box, header, font, totals)
+    cut = []
+    height = draw_table(svg, rows, box, header, font, totals, cut)
     layer, _shapes = svg.layer("table")
-    return {
+    result = {
         "layer": layer,
         "rows": len(rows),
         "columns": columns,
         "height": round(height),
     }
+    if cut:  # use a wider rect, a smaller font_size or shorter text
+        result["truncated"] = cut[:40]
+    return result
 
 
 # --------------------------------------------------------------------------
@@ -1002,7 +1109,7 @@ def label_diagram(params):
             shown = (
                 "{0}.  ____________".format(number)
                 if blank
-                else _fit(text, size, width * 0.3)
+                else svg.fit(text, size, width * 0.3)
             )
             wide = _text_size(shown, size)[0]
             start = margin if side == "left" else width - margin - wide
@@ -1017,9 +1124,14 @@ def label_diagram(params):
                 "#ffffff",
             )
             svg.text(start, row + size * 0.35, shown, size, "start")
+    hidden = _hide_layers(doc, "labels" if blank else "worksheet labels")
     layer, _shapes = svg.layer("worksheet labels" if blank else "labels")
-    return {
+    result = {
         "layer": layer,
         "labels": len(points),
         "key": [{"number": n, "text": points[i][2]} for n, i in enumerate(order, 1)],
     }
+    _notes(result, svg, [])
+    if hidden:
+        result["hidden"] = hidden
+    return result

@@ -168,166 +168,68 @@ Restart the client. If Krita is closed, the agent calls `start_krita`; only
 
 ## Tools
 
-| Tool | What it does |
-| --- | --- |
-| `status` | Krita version and every open document |
-| `inspect_document` | Canvas, colour space, full layer tree, selection |
-| `create_document` / `open_document` | Make or load a document |
-| `save_document` / `export_document` | Save in place or save-as; export to PNG/JPEG/etc. |
-| `close_document` | Close a document (see *Known issue*) |
-| `start_krita` | Start Krita and wait for the bridge |
-| `render` | Convert `.svg`/`.kra` files, with Krita open or closed |
-| `add_svg` | Add editable vector shapes from SVG |
-| `list_shapes` | Name, type, bounds and text of each vector shape |
-| `edit_text` | Find and replace label text in place |
-| `remove_shapes` | Delete vector shapes by name or index |
-| `transform_image` | resize canvas, scale, rotate, crop, flatten |
-| `create_layer` / `set_layer` / `delete_layer` | Layer stack management |
-| `duplicate_layer` / `move_layer` / `merge_layer_down` | Restacking and merging |
-| `get_image` | Render the canvas and return a PNG Claude can see |
-| `get_pixel` | Exact colour at one pixel |
-| `draw` | Shapes, text, gradients, bitmaps onto a paint layer |
-| `apply_filter` | Any Krita filter, whole layer or a region |
-| `set_selection` | rect / all / none / invert / grow / shrink / feather |
-| `list_capabilities` | Filter names and parameters, blending mode ids |
-| `trigger_action` | Fire a Krita menu action by id (`edit_undo`, …); returns at once |
-| `run_python` | Arbitrary Python inside Krita, full libkis access |
-| `self_test` | End-to-end health check |
+15 tools, 107 actions. Call a tool with the action and that action's arguments:
 
-### Drawing
+```json
+{"action": "add_qr_code", "args": {"document": "Poster", "text": "https://krita.org"}}
+```
 
-`draw` takes a list of commands rendered in order onto an RGBA/8-bit paint
-layer: `fill_rect`, `rect` (optional corner radius), `ellipse`, `circle`,
-`line`, `polyline`, `polygon`, `text`, `linear_gradient`, `radial_gradient`,
-`image` (paste a base64 PNG), and `clear` (erase to transparency). Colours
-accept `#rrggbb`, `#rrggbbaa`, SVG names, or `[r,g,b,a]`.
+Each tool's description lists its actions with their arguments. For the full
+schema of one action, call `{"action": "help", "args": {"action": "add_qr_code"}}`.
+A wrong call answers with that schema. `run_python` is on its own, so a client
+can ask approval for it separately; it takes `{"code": ...}` directly.
 
-Geometry uses `w`/`h`; outline thickness is `stroke_width`, kept separate so
-the two can't be confused. Only the union of affected pixels is read, painted
-and written back, so a small shape on a huge canvas stays cheap.
+| Tool | For | Actions |
+| --- | --- | --- |
+| `app` | Krita itself | `status`, `start_krita`, `self_test`, `list_actions`, `trigger_action`, `inspect_dialog`, `answer_dialog`, `list_capabilities`, `list_brush_presets`, `list_fonts` |
+| `document` | Files, canvas, restore points | `create_document`, `open_document`, `save_document`, `close_document`, `transform_image`, `set_guides`, `checkpoint`, `list_checkpoints`, `restore_checkpoint` |
+| `inspect` | Look and check | `inspect_document`, `get_image`, `get_pixel`, `compare_images`, `tile_preview`, `layout_check`, `check_contrast`, `check_palette` |
+| `layer` | Layers, styles, filters | `create_layer`, `set_layer`, `delete_layer`, `duplicate_layer`, `move_layer`, `merge_layer_down`, `set_layer_style`, `apply_filter`, `add_adjustment`, `set_adjustment` |
+| `paint` | Pixels | `draw`, `paint_stroke`, `paint_symmetry`, `fill_gradient`, `place_image`, `offset_wrap` |
+| `select_transform` | Selections, warping, redaction | `set_selection`, `select_shape`, `transform_layer`, `perspective_layer`, `warp_layer`, `redact` |
+| `vector` | Editable shapes and text | `add_svg`, `add_text`, `list_shapes`, `edit_text`, `transform_shapes`, `style_shapes`, `align_shapes`, `remove_shapes` |
+| `diagram` | Diagrams and annotation | `build_diagram`, `place_icon`, `list_icons`, `connect_shapes`, `update_connectors`, `annotate`, `label_diagram` |
+| `building` | Floor plans and trades | `floor_plan`, `add_dimension`, `title_block`, `scale_bar`, `place_symbols`, `draw_run`, `takeoff` |
+| `chart` | Data and maths | `plot_chart`, `plot_function`, `math_figure`, `add_table`, `add_qr_code` |
+| `page` | Ready-made pages | `storyboard_sheet`, `timeline`, `calendar_page`, `kanban_board`, `book_cover`, `contact_sheet`, `ad_set` |
+| `comic` | Manga and comics | `manga_template`, `panel_layout`, `speech_balloon`, `effect_lines`, `screentone`, `flat_fill` |
+| `media` | Video, looks, memes | `render_clip`, `import_animation`, `set_frame`, `apply_look`, `add_glow`, `make_meme` |
+| `export` | Write and convert files | `export_document`, `export_pdf`, `export_svg`, `export_cmyk`, `export_slices`, `export_sprite_sheet`, `export_frames`, `export_slides`, `export_book`, `export_variants`, `colorways`, `render` |
 
-### Diagram helpers
+**Upgrading from 1.x:** every old tool is now an action with the same name and
+arguments. Change `add_table {…}` to `chart {"action": "add_table", "args": {…}}`.
 
-| Tool | What it does |
-| --- | --- |
-| `checkpoint` / `list_checkpoints` / `restore_checkpoint` | Save a restore point and go back to it; the file on disk is untouched until you save |
-| `layout_check` | Report overlapping text, text across box edges, lines through text and off-canvas shapes |
-| `transform_shapes` / `style_shapes` | Move, resize, rotate and restyle vector shapes without redrawing them |
-| `connect_shapes` / `update_connectors` | Straight or elbow connectors that follow the shapes they join |
-| `list_icons` / `place_icon` | Place built-in or your own SVG icons with a label |
-| `import_animation` / `export_frames` | Make an animated layer from images; export frames as PNG |
-| `list_actions` / `inspect_dialog` / `answer_dialog` | Find menu actions and drive the window they open |
+Also new in 2.0, to check when upgrading:
 
-Put your own SVG icons in `~/Pictures/krita-icons` (or set `KRITA_MCP_ICONS`).
-While a Krita dialog is open, only `status`, `list_actions`, `inspect_dialog`
-and `answer_dialog` run. Native Windows file pickers cannot be driven. Adding
-single keyframes to an existing layer is not supported.
+- Refused instead of silently accepted: relative file paths, deleting a locked
+  layer, unknown blending modes and filter values, a chart, table, balloon or
+  panel area mostly off the canvas, overlapping floor-plan openings, and QR
+  colours too light to scan.
+- CSV numbers: `1,234` still means 1234, but `1,5` is no longer read as 15.
+  Files that separate with `;` are now read, decimal commas included.
+- `takeoff` warns when its scale differs from the one the drawing was made at.
+- `label_diagram` hides the blank worksheet's labels when it draws the answer
+  key, and the other way round.
+- `make_meme` run again replaces its earlier text and caption bar.
+- `takeoff` lists each pipe or cable size on its own line. A rate for the
+  service still covers every size.
+- `math_figure` with `axes: false` and no ranges fits the figure to its box.
+- `export_slides` does not print the plain `Background` layer as a slide.
+- New: `set_frame`, `inherit_alpha` and `alpha_locked` on layers, `nearest` for `export_slices`,
+  `font_size` and `text_color` for charts.
 
-### Art and print
+### Things the actions do not do
 
-| Tool | What it does |
-| --- | --- |
-| `list_brush_presets` / `paint_stroke` | Paint a line or curve with a real brush preset, colour, size, opacity and per-point pressure |
-| `place_image` | Put an image file on a new layer, with optional scaling |
-| `transform_layer` / `perspective_layer` | Scale, shear, rotate and move a paint or group layer with its masks; warp it onto four corners |
-| `warp_layer` | Warp a paint or group layer by dragging points; reversible, delete the mask to undo |
-| `select_shape` | Ellipse, polygon or colour-range selections, with tolerance, feather and invert |
-| `add_adjustment` / `set_adjustment` | Editable filter layers and filter masks you can change later |
-| `set_layer_style` | Add or clear a drop shadow and outline |
-| `export_cmyk` | Export a flattened CMYK copy for print; the open document stays RGB |
+- `render_clip` needs `ffmpeg`.
+- Liquify and adding single animation frames are not supported.
+- While a Krita dialog is open, only `status`, `list_actions`, `inspect_dialog`
+  and `answer_dialog` run. Native Windows file pickers cannot be driven.
+- `paint_stroke` below 100% opacity and `perspective_layer` write pixels
+  directly, so Krita cannot undo them: `checkpoint` first. Warp masks do not move
+  with their layer.
 
-Pressure works by chaining short strokes, so whether it changes width or opacity
-depends on the preset. A stroke below 100% opacity and `perspective_layer`
-write pixels directly, so Krita cannot undo them: run `checkpoint` first.
-Warp masks do not move with their layer, so position before warping. Locked
-layers are refused, as are results over 100 megapixels. Liquify is not
-supported.
-
-### Engineering, architecture and trades
-
-| Tool | What it does |
-| --- | --- |
-| `build_diagram` | A whole flow or network diagram in one call, laid out without overlaps |
-| `redact` | Irreversibly remove rectangles from every paint layer, hidden ones included |
-| `annotate` | Boxes, arrows, numbered callouts and notes over a screenshot |
-| `align_shapes` | Align and space shapes; labels travel and connectors reroute |
-| `floor_plan` | Walls, doors, windows and room areas in mm at a paper scale |
-| `add_dimension`, `title_block`, `scale_bar` | Dimension lines, drawing border and title block, scale bar and north arrow |
-| `place_symbols` | Electrical, plumbing and furniture symbols, to scale, with a legend |
-| `draw_run` | Pipe, cable and duct runs in the usual line styles, with real lengths |
-| `takeoff` | Quantities from symbols, runs and measured lengths and areas; priced bill and CSV |
-
-### Designers, print and publishing
-
-| Tool | What it does |
-| --- | --- |
-| `export_slices` | Each layer or group to its own trimmed PNG, with optional @2x/@3x |
-| `export_pdf` | One-page PDF at an exact size, with bleed and crop marks |
-| `export_svg` | Vector layers to an SVG the size of the canvas |
-| `add_text`, `list_fonts` | Wrapped, editable text in a box; installed font families |
-| `set_guides` | Guides by position, or a column and margin grid |
-| `check_contrast` | WCAG contrast ratio with AA and AAA pass or fail |
-
-### Painting, textures and game art
-
-| Tool | What it does |
-| --- | --- |
-| `fill_gradient` | Linear or radial gradient on a paint layer, limited to the selection |
-| `export_sprite_sheet` | Frames or layers to a PNG grid plus a JSON map |
-| `paint_symmetry` | Brush strokes mirrored vertically, horizontally or both |
-| `tile_preview`, `offset_wrap` | Check a texture for seams and move the seams into view |
-| `compare_images` | What changed between two image files |
-
-### Illustrators, mangaka and creative directors
-
-| Tool | What it does |
-| --- | --- |
-| `panel_layout` | Comic panels with gutters and slanted dividers, numbered in reading order |
-| `speech_balloon` | Balloons with tails and fitted, editable text, including vertical Japanese |
-| `effect_lines`, `screentone` | Focus and speed lines; halftone tones |
-| `manga_template` | B4 or A4 manuscript page with trim, bleed and frame guides |
-| `export_book` | Pages to a PDF and/or CBZ, right to left by default |
-| `flat_fill` | Flat colours under line art, with gap closing |
-| `contact_sheet` | Mood board or review sheet from image files |
-| `export_variants` | One artwork to several sizes around a focus point |
-| `check_palette`, `colorways` | Find off-brand colours; export recoloured variants |
-
-### Teaching, data and maths
-
-| Tool | What it does |
-| --- | --- |
-| `plot_chart` | Bar, line, pie, scatter with trend line, histogram and box plot, from numbers or CSV |
-| `plot_function` | Functions of x with grid, axes and legend |
-| `math_figure` | Points, lines, vectors, polygons, circles, angles, curves and shaded area, with measures |
-| `add_table` | Table from rows or CSV, with totals |
-| `label_diagram` | Leader-line labels, or a numbered worksheet with an answer key |
-| `add_qr_code` | Scannable vector QR code |
-
-### Writing, film and production
-
-| Tool | What it does |
-| --- | --- |
-| `storyboard_sheet` | Storyboard pages with shot notes and running time |
-| `timeline` | Timeline or Gantt chart |
-| `book_cover` | Print wrap cover with spine width, bleed and safe guides |
-
-### Video, social media and memes
-
-| Tool | What it does |
-| --- | --- |
-| `render_clip` | Images, documents and video cuts to MP4, WebM or GIF: camera moves, beat punches, captions, blurred vertical reframe, music (needs ffmpeg) |
-| `apply_look` | phonk, aura, vhs, cinematic, noir, dreamy or deepfry grade on its own layer |
-| `add_glow` | Aura glow around a cut-out subject or lettering |
-| `make_meme` | Impact top and bottom text and/or a white caption bar |
-| `export_slides` | Multi-page PDF deck from layers or images |
-
-### Planners, project managers and marketing
-
-| Tool | What it does |
-| --- | --- |
-| `calendar_page` | Month calendar with single and multi-day events |
-| `kanban_board` | Board with card counts and work-in-progress limit warnings |
-| `ad_set` | One campaign as PNG ads in several sizes, with A/B variants and contrast figures |
+Put your own SVG icons for `place_icon` in `~/Pictures/krita-icons` (or set
+`KRITA_MCP_ICONS`).
 
 ### Addressing layers
 
@@ -456,7 +358,7 @@ vector test document open, because closing documents can crash Krita.
 Diagnostics:
 
 ```bash
-python mcp_server.py --list-tools
+python mcp_server.py --list-tools   # tools and their actions
 python mcp_server.py --call status
 python mcp_server.py --call draw --params-file commands.json
 ```
@@ -477,7 +379,8 @@ objects already exist.
 ```
 mcp_server.py              MCP server (stdlib only) + CLI
 svgprep.py                 SVG rewrites Krita needs
-tools_<area>.py            tool definitions, one file per family
+toolset.py                 groups the actions into the public tools
+tools_<area>.py            action schemas, one file per family
 test_<area>.py             live tests for that family
 test_fork.py               offline tests for this fork's changes
 install.ps1 / install.sh   install and enable the plugin

@@ -13,6 +13,7 @@ from xml.sax.saxutils import quoteattr
 
 from .compat import QByteArray, QPointF, QRectF, QTimer, QTransform, QtWidgets
 from .ops import (
+    _text_elements,
     OPS,
     OpError,
     _abspath,
@@ -265,6 +266,15 @@ def _route(a, b, route):
         return [_clip(a, cb), _clip(b, ca)]
     gap_x = max(b.left() - a.right(), a.left() - b.right())
     gap_y = max(b.top() - a.bottom(), a.top() - b.bottom())
+    if route == "loop":  # a cycle's return edge stays clear of the forward row
+        clear = max(16.0, min(a.height(), b.height()) * 0.4)
+        if gap_x >= gap_y:
+            y = max(a.bottom(), b.bottom()) + clear
+            return [QPointF(ca.x(), a.bottom()), QPointF(ca.x(), y),
+                    QPointF(cb.x(), y), QPointF(cb.x(), b.bottom())]
+        x = max(a.right(), b.right()) + clear
+        return [QPointF(a.right(), ca.y()), QPointF(x, ca.y()),
+                QPointF(x, cb.y()), QPointF(b.right(), cb.y())]
     if gap_x >= gap_y:
         right = cb.x() >= ca.x()
         p = QPointF(a.right() if right else a.left(), ca.y())
@@ -626,6 +636,11 @@ def op_style_shapes(params):
         _restyle(
             element, dict(changes, **{n: "%.3f" % (v / own) for n, v in sizes.items()})
         )
+        if "stroke" in changes or "stroke_width" in sizes:
+            # Outline behind the letters; over them a wide stroke hides the text.
+            for text in _text_elements(element):
+                text.set("paint-order", "stroke")
+                text.set("stroke-linejoin", "round")
         plans.append((shapes.index(shape), ET.tostring(root, encoding="unicode")))
 
     for position, svg in plans:
@@ -793,6 +808,9 @@ def op_layout_check(params):
                 text, box = (a, b) if kind_a == "text" else (b, a)
                 if not inside(text, box):
                     report("text_crosses_box_edge", *pair)
+            # Panel rows may slant and thought trails touch their balloon.
+            elif layer_a == layer_b and layer_a in ("Panels", "Balloons"):
+                continue
             elif not inside(a, b) and not inside(b, a):
                 report("boxes_partly_overlap", *pair)
     for layer, name, segments in found["lines"]:
@@ -965,6 +983,21 @@ def op_import_animation(params):
         "keyframes": [t for t in range(first, last + 1) if new[0].hasKeyframeAtTime(t)],
         "last_frame": doc.fullClipRangeEndTime(),
         "fps": doc.framesPerSecond(),
+    }
+
+
+@op("set_frame", timeout=30.0)
+def op_set_frame(params):
+    doc = resolve_document(params.get("document"))
+    frame = _as_int(_req(params, "frame"), "frame")
+    if not 0 <= frame <= 100000:
+        raise OpError("frame must be 0 to 100000")
+    doc.setCurrentTime(frame)
+    _refresh(doc)
+    return {
+        "frame": doc.currentTime(),
+        "first": doc.fullClipRangeStartTime(),
+        "last": doc.fullClipRangeEndTime(),
     }
 
 

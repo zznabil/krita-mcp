@@ -9,13 +9,14 @@ import tempfile
 import time
 
 import mcp_server as m
+from test_mcp import public
 
 WORK = tempfile.mkdtemp(prefix="krita-diagram-test-")
 FAILED = []
 
 
 def call(tool_name, **args):
-    out = m.call_tool(tool_name, args)[0]["text"]
+    out = m.call_tool(*public(tool_name, args))[0]["text"]
     try:
         return json.loads(out)
     except ValueError:
@@ -49,7 +50,7 @@ def problems(kind):
 
 def refused(tool_name, **args):
     try:
-        m.call_tool(tool_name, args)
+        m.call_tool(*public(tool_name, args))
     except m.BridgeError:
         return True
     return False

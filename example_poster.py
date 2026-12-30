@@ -19,6 +19,8 @@ import sys
 import threading
 import time
 
+import toolset
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER = os.path.join(HERE, "mcp_server.py")
 
@@ -68,8 +70,10 @@ class Client:
         self._send({"jsonrpc": "2.0", "method": method})
 
     def call(self, name, arguments=None, timeout=180):
+        group = toolset.OWNER[name]
         reply = self.request("tools/call",
-                             {"name": name, "arguments": arguments or {}},
+                             {"name": group, "arguments": {
+                                 "action": name, "args": arguments or {}}},
                              timeout)
         result = reply.get("result")
         if result is None:

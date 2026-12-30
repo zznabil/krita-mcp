@@ -30,7 +30,8 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
              "changes width or opacity depends on the preset. Opacity below "
              "100 writes pixels directly (not undoable).",
              on_layer(
-                 points=points(1),
+                 points=dict(points(1), description=(
+                     "[[x, y] or [x, y, pressure 0-1], ...]")),
                  preset=dict(string, description=(
                      "Preset name or unique part of it; default is the brush "
                      "currently selected in Krita.")),
@@ -62,14 +63,17 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
              "Perspective-warp a paint layer so its content's corners land on "
              "four canvas points: top-left, top-right, bottom-right, "
              "bottom-left. Resamples pixels (not undoable).",
-             on_layer(corners=points()),
+             on_layer(corners=dict(points(), description=(
+                 "[[x, y] x4: top-left, top-right, bottom-right, bottom-left]"))),
              required=["corners"]),
         tool("warp_layer",
              "Non-destructively warp a paint or group layer: each move is "
              "[from_x, from_y, to_x, to_y] in canvas pixels. Adds a transform "
              "mask; delete it to undo.",
              on_layer(
-                 moves={"type": "array", "items": {
+                 moves={"type": "array",
+                        "description": "[[from_x, from_y, to_x, to_y], ...]",
+                        "items": {
                      "type": "array", "items": number,
                      "minItems": 4, "maxItems": 4}},
                  mode={"type": "string",
@@ -87,7 +91,7 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
                  shape={"type": "string",
                         "enum": ["ellipse", "polygon", "color"]},
                  x=number, y=number, width=number, height=number,
-                 points=points(),
+                 points=dict(points(), description="[[x, y], ...]"),
                  color=color,
                  at=dict(points()["items"], description="[x, y] to sample."),
                  tolerance=dict(integer, description=(

@@ -189,7 +189,8 @@ def prepare(text):
     try:
         root = ET.fromstring(text)
     except ET.ParseError as exc:
-        raise ValueError("not well-formed SVG: {0}".format(exc))
+        raise ValueError(
+            "not well-formed SVG (it needs one <svg> root): {0}".format(exc))
     if _local(root.tag) != "svg":
         raise ValueError(
             "expected an <svg> root element, got <{0}>".format(_local(root.tag))

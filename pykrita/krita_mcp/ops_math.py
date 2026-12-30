@@ -2,6 +2,7 @@
 
 import math
 
+from .imaging import parse_color
 from .ops import OpError, op, resolve_document
 from .ops_edu import _box, _fit, _number, _Svg, _ticks, _label, compile_expression
 
@@ -27,6 +28,38 @@ def _range(value, name):
     return low, high
 
 
+def _figure_points(item):
+    """The corner points an item was given, in figure units."""
+    points = list(item.get("points") or [])
+    points += [item[k] for k in ("at", "from", "to", "centre", "center")
+               if isinstance(item.get(k), list)]
+    return points
+
+
+def _fit_ranges(items):
+    """Ranges around a geometry figure; [-10, 10] when graphs need the range."""
+    default = ([-10, 10], [-10, 10])
+    xs, ys = [], []
+    try:
+        for item in items:
+            if item.get("type") in ("line", "area", "curve", "function"):
+                return default
+            points = _figure_points(item)
+            centre = item.get("centre", item.get("center"))
+            if centre is not None and item.get("radius") is not None:
+                (x, y), r = centre, float(item["radius"])
+                points += [[x - r, y - r], [x + r, y + r]]
+            for point in points:
+                xs.append(float(point[0]))
+                ys.append(float(point[1]))
+    except (TypeError, ValueError, IndexError, KeyError):
+        return default  # the item checks report what is wrong
+    if not xs:
+        return default
+    pad = 0.18 * (max(max(xs) - min(xs), max(ys) - min(ys)) or 5.0)
+    return ([min(xs) - pad, max(xs) + pad], [min(ys) - pad, max(ys) + pad])
+
+
 @op("math_figure", timeout=60.0, mutates=True)
 def math_figure(params):
     doc = resolve_document(params.get("document"))
@@ -37,8 +70,11 @@ def math_figure(params):
         or not all(isinstance(i, dict) for i in items)
     ):
         raise OpError("items: 1 to 200 objects with a type")
-    x_low, x_high = _range(params.get("x_range", [-10, 10]), "x_range")
-    y_low, y_high = _range(params.get("y_range", [-10, 10]), "y_range")
+    # With axes the usual -10..10 is expected; a bare figure fills its box.
+    fitted = (([-10, 10], [-10, 10]) if params.get("axes", True)
+              else _fit_ranges(items))
+    x_low, x_high = _range(params.get("x_range", fitted[0]), "x_range")
+    y_low, y_high = _range(params.get("y_range", fitted[1]), "y_range")
     x0, y0, w, h = _box(doc, params)
     size = max(8.0, min(w, h) / 40.0)
     margin = size * 2.2
@@ -73,6 +109,7 @@ def math_figure(params):
         for t in step_y:
             if y_low <= t <= y_high:
                 svg.path([at((x_low, t)), at((x_high, t))], "#dddddd", thin)
+    ticks = []  # drawn after the items, so shading cannot hide them
     if axes:
         if y_low <= 0 <= y_high:
             svg.path([at((x_low, 0)), at((x_high, 0))], width=line)
@@ -80,7 +117,7 @@ def math_figure(params):
                 if t and x_low <= t <= x_high:
                     x, y = at((t, 0))
                     svg.path([(x, y - size / 4), (x, y + size / 4)], width=thin)
-                    svg.text(x, y + size * 1.15, _label(t), size * 0.8)
+                    ticks.append((x, y + size * 1.15, _label(t), size * 0.8))
             svg.text(right + size * 0.8, at((0, 0))[1] + size * 0.3, "x", size)
         if x_low <= 0 <= x_high:
             svg.path([at((0, y_low)), at((0, y_high))], width=line)
@@ -88,8 +125,8 @@ def math_figure(params):
                 if t and y_low <= t <= y_high:
                     x, y = at((0, t))
                     svg.path([(x - size / 4, y), (x + size / 4, y)], width=thin)
-                    svg.text(
-                        x - size * 0.5, y + size * 0.3, _label(t), size * 0.8, "end"
+                    ticks.append(
+                        (x - size * 0.5, y + size * 0.3, _label(t), size * 0.8, "end")
                     )
             svg.text(at((0, 0))[0], top - size * 0.6, "y", size)
 
@@ -107,6 +144,37 @@ def math_figure(params):
                 fill=fill,
             )
 
+    try:
+        spots = {(float(q[0]), float(q[1])) for i in items for q in _figure_points(i)}
+    except (TypeError, ValueError, IndexError, KeyError):
+        spots = set()  # the item checks below report what is wrong
+    heart = (
+        at((sum(q[0] for q in spots) / len(spots),
+            sum(q[1] for q in spots) / len(spots)))
+        if len(spots) > 2 else None
+    )
+
+    def outward(entry, p, run=None, fill="#000000"):
+        """Label pixel point `p` on the side facing out of the figure."""
+        if not entry.get("label"):
+            return
+        ux, uy = (p[0] - heart[0], p[1] - heart[1]) if heart else (1.0, -1.0)
+        if run:  # square to the segment
+            nx, ny = run[1], -run[0]
+            if nx * ux + ny * uy < 0 or (nx * ux + ny * uy == 0 and ny > 0):
+                nx, ny = -nx, -ny
+            ux, uy = nx, ny
+        length = math.hypot(ux, uy) or 1.0
+        ux, uy = ux / length, uy / length
+        svg.text(
+            p[0] + size * 0.6 * ux,
+            p[1] + size * (0.6 * uy + 0.35),
+            entry["label"],
+            size,
+            "start" if ux > 0.35 else "end" if ux < -0.35 else "middle",
+            fill=fill,
+        )
+
     def require(points):
         for p in points:
             if not inside(p):
@@ -122,7 +190,7 @@ def math_figure(params):
             p = _pair(item.get("at"), "at")
             require([p])
             svg.dot(*at(p), max(2.5, size * 0.28), colour)
-            name(item, p)
+            outward(item, at(p))
         elif kind in ("segment", "vector", "line"):
             a, b = _pair(item.get("from"), "from"), _pair(item.get("to"), "to")
             require([a, b])
@@ -160,7 +228,8 @@ def math_figure(params):
                     fill=colour,
                     close=True,
                 )
-            name(item, ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2), fill=colour)
+            (ax, ay), (bx, by) = at(a), at(b)
+            outward(item, ((ax + bx) / 2, (ay + by) / 2), (bx - ax, by - ay), colour)
             if kind != "line":
                 measures.append(
                     {
@@ -293,11 +362,20 @@ def math_figure(params):
             base = min(max(0.0, y_low), y_high)
             svg.path(
                 [at((a, base))] + curve + [at((b, base))],
-                colour,
+                "none",
                 line,
                 fill="#bcd9ec",
                 close=True,
             )
+            # Outline only the curve itself, not where the range clipped it.
+            run = []
+            for point, y in zip(curve + [None], ys + [None]):
+                if y is not None and y_low <= y <= y_high:
+                    run.append(point)
+                    continue
+                if len(run) > 1:
+                    svg.path(run, colour, line)
+                run = []
             integral = (
                 (b - a)
                 / count
@@ -345,6 +423,8 @@ def math_figure(params):
                 "type is point, segment, line, vector, polygon, "
                 "circle, angle, area, curve or text"
             )
+    for tick in ticks:
+        svg.text(*tick)
     layer, _shapes = svg.layer("maths figure")
     return {"layer": layer, "measures": measures, "unit_pixels": round(unit, 3)}
 
@@ -662,7 +742,15 @@ def add_qr_code(params):
             "size must be at least {0} pixels for this text".format(modules * 2)
         )
     real = cell * modules
-    dark = str(params.get("colour") or "#000000")
+    colour = parse_color(params.get("colour") or "#000000")
+    light = 0.0
+    for part, weight in ((colour.redF(), 0.2126), (colour.greenF(), 0.7152),
+                         (colour.blueF(), 0.0722)):
+        light += weight * (part / 12.92 if part <= 0.04045
+                           else ((part + 0.055) / 1.055) ** 2.4)
+    if 1.05 / (light + 0.05) < 3:
+        raise OpError("colour is too light for a scanner to read on white")
+    dark = colour.name()
     svg = _Svg(doc)
     svg.rect(x, y, real, real, "#ffffff")
     d = []
