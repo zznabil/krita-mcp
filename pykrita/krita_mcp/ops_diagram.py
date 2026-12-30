@@ -29,6 +29,7 @@ from .ops import (
     _refresh,
     _req,
     _restore_text_transforms,
+    _repaint,
     _shape_list,
     _shapes,
     _vector_layer,
@@ -213,7 +214,7 @@ def _by_name(shapes, name):
 
 def _finish(doc, node):
     doc.setModified(True)
-    _refresh(doc)
+    _repaint(doc)
     return {"layer": node.name(), "shapes": _shape_list(doc, node)}
 
 
@@ -519,10 +520,13 @@ def op_transform_shapes(params):
             labels.append(
                 (label, moved.center().x() - centre.x(), moved.bottom() - bottom)
             )
+    # update() before as well as after, or the old place is not repainted.
     for shape in targets:
+        shape.update()
         shape.setTransformation(shape.transformation() * change)
         shape.update()
     for label, lx, ly in labels:
+        label.update()
         label.setTransformation(label.transformation() * QTransform().translate(lx, ly))
         label.update()
     doc.waitForDone()

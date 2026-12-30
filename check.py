@@ -19,7 +19,13 @@ import mcp_server
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OFFLINE = ("test_fork.py", "test_schema.py")
-LIVE = ("test_mcp.py", "test_diagram.py", "test_art.py")
+# Every other test_*.py needs Krita; a new one is picked up without listing it.
+LIVE = ["test_mcp.py"] + sorted(
+    name
+    for name in os.listdir(HERE)
+    if name.startswith("test_") and name.endswith(".py")
+    and name not in OFFLINE + ("test_mcp.py",)
+)
 
 
 def call(name):
@@ -47,6 +53,14 @@ def restart_krita():
     time.sleep(2)
     subprocess.run(install, cwd=HERE, check=True, capture_output=True)
     call("start_krita")
+    # The kill above can leave autosaves of test drawings; Krita then asks a few
+    # seconds after starting. Cancel keeps the files and frees the tests.
+    for _ in range(10):
+        time.sleep(1)
+        dialog = call("inspect_dialog")
+        if dialog["open"] and dialog["title"].startswith("Recover Files"):
+            mcp_server.call_tool("answer_dialog", {"button": "Cancel"})
+            break
 
 
 def main():
@@ -54,7 +68,7 @@ def main():
     tests = OFFLINE
     if "--offline" not in sys.argv:
         restart_krita()
-        tests = OFFLINE + LIVE
+        tests = [*OFFLINE, *LIVE]
     failed = []
     for test in tests:
         print("==", test, flush=True)

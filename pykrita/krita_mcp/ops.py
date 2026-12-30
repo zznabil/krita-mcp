@@ -46,7 +46,7 @@ from .compat import (
 from . import imaging
 from .imaging import ImagingError, parse_color
 
-PLUGIN_VERSION = "1.3.0"
+PLUGIN_VERSION = "1.4.0"
 
 OPS = {}
 
@@ -285,8 +285,15 @@ def _insert_node(parent, child, ui_index):
     count = len(siblings)
     ui_index = max(0, min(count, ui_index))
     below_pos = count - ui_index - 1
-    above = siblings[below_pos] if below_pos >= 0 else None
-    parent.addChildNode(child, above)
+    if below_pos >= 0 or not siblings:
+        parent.addChildNode(child, siblings[below_pos] if siblings else None)
+        return
+    # libkis cannot insert under the lowest child (None means on top), so put
+    # the child above it and then lift that one back over the child.
+    lowest = siblings[0]
+    parent.addChildNode(child, lowest)
+    parent.removeChildNode(lowest)
+    parent.addChildNode(lowest, child)
 
 
 def _node_entry(node, path, index_path, index, active_uuid, active_name):
@@ -461,6 +468,24 @@ def _parent_of(doc, node):
 def _refresh(doc):
     doc.refreshProjection()
     doc.waitForDone()
+
+
+def _repaint(doc):
+    """Repaint the vector layers, then the image.
+
+    Krita repaints a changed shape from a timer and does not clear where it used
+    to be, so invalidate the whole canvas and give that timer time to run.
+    """
+    canvas = QRectF(0, 0, doc.width() * 72.0 / doc.xRes(),
+                    doc.height() * 72.0 / doc.yRes())
+    stack = [doc.rootNode()]
+    while stack:
+        node = stack.pop()
+        stack.extend(node.childNodes())
+        if node.type() == "vectorlayer" and node.shapes():
+            node.shapes()[0].updateAbsolute(canvas)
+    _settle_after_close(0.15)
+    _refresh(doc)
 
 
 def _trace(text):
@@ -1397,7 +1422,7 @@ def op_edit_text(params):
         shape.setZIndex(z_index)
         shape.update()
     doc.setModified(True)
-    _refresh(doc)
+    _repaint(doc)
     return {
         "layer": node.name(),
         "replaced": sum(e[2] for e in edits),
@@ -1420,7 +1445,7 @@ def op_remove_shapes(params):
     for shape in doomed.values():
         shape.remove()
     doc.setModified(True)
-    _refresh(doc)
+    _repaint(doc)
     return {
         "layer": node.name(),
         "removed": len(doomed),
@@ -2308,7 +2333,7 @@ def op_timeout(name, default=30.0):
 import importlib  # noqa: E402
 import sys  # noqa: E402
 
-for _name in ("ops_art", "ops_diagram"):
+for _name in ("ops_art", "ops_biz", "ops_diagram", "ops_layout", "ops_publish", "ops_paint", "ops_manga", "ops_studio", "ops_plan", "ops_edu", "ops_story", "ops_look", "ops_motion", "ops_trade", "ops_math"):
     # Drop the cached module so reloading ops re-registers its operations.
     sys.modules.pop("%s.%s" % (__package__, _name), None)
     importlib.import_module("." + _name, __package__)

@@ -25,9 +25,21 @@ import time
 import svgprep
 import tools_art
 import tools_diagram
+import tools_biz
+import tools_edu
+import tools_layout
+import tools_look
+import tools_manga
+import tools_motion
+import tools_paint
+import tools_plan
+import tools_publish
+import tools_story
+import tools_studio
+import tools_trade
 
 SERVER_NAME = "krita"
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.4.0"
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 PREFERRED_PROTOCOL = "2025-06-18"
@@ -857,7 +869,9 @@ TOOLS = [
          {}),
 ]
 
-for _extension in (tools_diagram, tools_art):
+for _extension in (tools_biz, tools_diagram, tools_art, tools_layout, tools_publish, tools_paint, tools_manga, tools_studio,
+                   tools_plan, tools_edu, tools_story,
+                   tools_look, tools_motion, tools_trade):
     TOOLS += _extension.build(tool, DOCUMENT_PROP, LAYER_PROP)
 
 TOOLS_BY_NAME = {t["name"]: t for t in TOOLS}
@@ -1047,6 +1061,7 @@ def drop_optional_nulls(schema, value):
 
 # Set once this session has imported animation frames.
 _frames_changed = False
+_last_call = 0.0
 
 
 def call_tool(name, arguments):
@@ -1079,12 +1094,15 @@ def call_tool(name, arguments):
         except ValueError as exc:
             raise BridgeError("invalid_request", str(exc))
 
-    global _frames_changed
-    # Krita crashes if an animated document closes straight after its frames
-    # change. Only its own idle event loop settles that, so wait out here.
-    if op == "close_document" and _frames_changed:
-        time.sleep(2.0)
+    global _frames_changed, _last_call
+    # Krita crashes if a document closes straight after its layers or frames
+    # change: the Layers docker and the animation code catch up only from
+    # Krita's own idle event loop, so wait out here.
+    if op == "close_document":
+        time.sleep(2.0 if _frames_changed
+                   else max(0.0, _last_call + 1.0 - time.monotonic()))
     result = BRIDGE.call(op, args)
+    _last_call = time.monotonic()
     if op == "import_animation":
         _frames_changed = True
 

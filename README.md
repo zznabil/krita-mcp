@@ -33,6 +33,11 @@ libraries — just tool calls.
 - `add_svg` and `render` make `<use>`, `<symbol>` and inherited fonts survive
   Krita's SVG importer.
 
+**Ready-made jobs** (see [Tools](#tools)): comics and manga, print and
+publishing, floor plans and trade take-offs, charts, maths figures and
+worksheets, storyboards, timelines and covers, planners, ad sets, memes and
+video clips.
+
 **Safety**
 
 - Saving or exporting over an existing file needs `overwrite: true`.
@@ -238,6 +243,92 @@ Warp masks do not move with their layer, so position before warping. Locked
 layers are refused, as are results over 100 megapixels. Liquify is not
 supported.
 
+### Engineering, architecture and trades
+
+| Tool | What it does |
+| --- | --- |
+| `build_diagram` | A whole flow or network diagram in one call, laid out without overlaps |
+| `redact` | Irreversibly remove rectangles from every paint layer, hidden ones included |
+| `annotate` | Boxes, arrows, numbered callouts and notes over a screenshot |
+| `align_shapes` | Align and space shapes; labels travel and connectors reroute |
+| `floor_plan` | Walls, doors, windows and room areas in mm at a paper scale |
+| `add_dimension`, `title_block`, `scale_bar` | Dimension lines, drawing border and title block, scale bar and north arrow |
+| `place_symbols` | Electrical, plumbing and furniture symbols, to scale, with a legend |
+| `draw_run` | Pipe, cable and duct runs in the usual line styles, with real lengths |
+| `takeoff` | Quantities from symbols, runs and measured lengths and areas; priced bill and CSV |
+
+### Designers, print and publishing
+
+| Tool | What it does |
+| --- | --- |
+| `export_slices` | Each layer or group to its own trimmed PNG, with optional @2x/@3x |
+| `export_pdf` | One-page PDF at an exact size, with bleed and crop marks |
+| `export_svg` | Vector layers to an SVG the size of the canvas |
+| `add_text`, `list_fonts` | Wrapped, editable text in a box; installed font families |
+| `set_guides` | Guides by position, or a column and margin grid |
+| `check_contrast` | WCAG contrast ratio with AA and AAA pass or fail |
+
+### Painting, textures and game art
+
+| Tool | What it does |
+| --- | --- |
+| `fill_gradient` | Linear or radial gradient on a paint layer, limited to the selection |
+| `export_sprite_sheet` | Frames or layers to a PNG grid plus a JSON map |
+| `paint_symmetry` | Brush strokes mirrored vertically, horizontally or both |
+| `tile_preview`, `offset_wrap` | Check a texture for seams and move the seams into view |
+| `compare_images` | What changed between two image files |
+
+### Illustrators, mangaka and creative directors
+
+| Tool | What it does |
+| --- | --- |
+| `panel_layout` | Comic panels with gutters and slanted dividers, numbered in reading order |
+| `speech_balloon` | Balloons with tails and fitted, editable text, including vertical Japanese |
+| `effect_lines`, `screentone` | Focus and speed lines; halftone tones |
+| `manga_template` | B4 or A4 manuscript page with trim, bleed and frame guides |
+| `export_book` | Pages to a PDF and/or CBZ, right to left by default |
+| `flat_fill` | Flat colours under line art, with gap closing |
+| `contact_sheet` | Mood board or review sheet from image files |
+| `export_variants` | One artwork to several sizes around a focus point |
+| `check_palette`, `colorways` | Find off-brand colours; export recoloured variants |
+
+### Teaching, data and maths
+
+| Tool | What it does |
+| --- | --- |
+| `plot_chart` | Bar, line, pie, scatter with trend line, histogram and box plot, from numbers or CSV |
+| `plot_function` | Functions of x with grid, axes and legend |
+| `math_figure` | Points, lines, vectors, polygons, circles, angles, curves and shaded area, with measures |
+| `add_table` | Table from rows or CSV, with totals |
+| `label_diagram` | Leader-line labels, or a numbered worksheet with an answer key |
+| `add_qr_code` | Scannable vector QR code |
+
+### Writing, film and production
+
+| Tool | What it does |
+| --- | --- |
+| `storyboard_sheet` | Storyboard pages with shot notes and running time |
+| `timeline` | Timeline or Gantt chart |
+| `book_cover` | Print wrap cover with spine width, bleed and safe guides |
+
+### Video, social media and memes
+
+| Tool | What it does |
+| --- | --- |
+| `render_clip` | Images, documents and video cuts to MP4, WebM or GIF: camera moves, beat punches, captions, blurred vertical reframe, music (needs ffmpeg) |
+| `apply_look` | phonk, aura, vhs, cinematic, noir, dreamy or deepfry grade on its own layer |
+| `add_glow` | Aura glow around a cut-out subject or lettering |
+| `make_meme` | Impact top and bottom text and/or a white caption bar |
+| `export_slides` | Multi-page PDF deck from layers or images |
+
+### Planners, project managers and marketing
+
+| Tool | What it does |
+| --- | --- |
+| `calendar_page` | Month calendar with single and multi-day events |
+| `kanban_board` | Board with card counts and work-in-progress limit warnings |
+| `ad_set` | One campaign as PNG ads in several sizes, with A/B variants and contrast figures |
+
 ### Addressing layers
 
 Layers are reported in docker order, top first. Reference one by name
@@ -352,6 +443,7 @@ python test_fork.py                # SVG, token file and request handling
 python test_schema.py              # tool argument schemas, no Krita needed
 python test_diagram.py             # diagram tools, needs Krita
 python test_art.py                 # art tools, needs Krita
+python test_<area>.py              # one tool family, needs Krita
 python example_poster.py           # paint the example poster
 python example_banner.py           # paint this README's banner
 ```
@@ -385,10 +477,8 @@ objects already exist.
 ```
 mcp_server.py              MCP server (stdlib only) + CLI
 svgprep.py                 SVG rewrites Krita needs
-tools_diagram.py           diagram tool definitions
-tools_art.py               art tool definitions
-test_diagram.py            live tests for the diagram tools
-test_art.py                live tests for the art tools
+tools_<area>.py            tool definitions, one file per family
+test_<area>.py             live tests for that family
 test_fork.py               offline tests for this fork's changes
 install.ps1 / install.sh   install and enable the plugin
 dev_reload.ps1             hot-reload during development
@@ -406,6 +496,19 @@ pykrita/
     ops.py                 the operations
     ops_diagram.py         diagram, animation and dialog operations
     ops_art.py             brush, transform, filter and print operations
+    ops_layout.py          diagram layout, redaction and annotation
+    ops_publish.py         slices, PDF, SVG, text and guides
+    ops_paint.py           gradients, sprite sheets, symmetry and tiling
+    ops_manga.py           panels, balloons, tones and books
+    ops_studio.py          flats, contact sheets, variants and palettes
+    ops_plan.py            floor plans and dimensions
+    ops_trade.py           plan symbols, runs and take-off
+    ops_edu.py             charts, function plots, tables and labels
+    ops_math.py            maths figures and QR codes
+    ops_story.py           storyboards, timelines and covers
+    ops_biz.py             calendars, boards and ad sets
+    ops_look.py            grades, glow and memes
+    ops_motion.py          slides and video frames
     icons/                 built-in SVG icons for place_icon
     imaging.py             QImage <-> Krita pixels, colour parsing
 ```
