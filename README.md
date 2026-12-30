@@ -224,7 +224,8 @@ single keyframes to an existing layer is not supported.
 | --- | --- |
 | `list_brush_presets` / `paint_stroke` | Paint a line or curve with a real brush preset, colour, size, opacity and per-point pressure |
 | `place_image` | Put an image file on a new layer, with optional scaling |
-| `transform_layer` / `perspective_layer` | Scale, shear, rotate and move a layer; warp it onto four corners |
+| `transform_layer` / `perspective_layer` | Scale, shear, rotate and move a paint or group layer with its masks; warp it onto four corners |
+| `warp_layer` | Warp a paint or group layer by dragging points; reversible, delete the mask to undo |
 | `select_shape` | Ellipse, polygon or colour-range selections, with tolerance, feather and invert |
 | `add_adjustment` / `set_adjustment` | Editable filter layers and filter masks you can change later |
 | `set_layer_style` | Add or clear a drop shadow and outline |
@@ -233,7 +234,9 @@ single keyframes to an existing layer is not supported.
 Pressure works by chaining short strokes, so whether it changes width or opacity
 depends on the preset. A stroke below 100% opacity and `perspective_layer`
 write pixels directly, so Krita cannot undo them: run `checkpoint` first.
-Warp and liquify are not supported.
+Warp masks do not move with their layer, so position before warping. Locked
+layers are refused, as are results over 100 megapixels. Liquify is not
+supported.
 
 ### Addressing layers
 
@@ -341,6 +344,7 @@ entry with no matching completion names the operation that killed it.
 ## Testing
 
 ```bash
+python check.py                    # release gate: all tests in a fresh Krita
 python mcp_server.py --selftest    # quick health check inside Krita
 python test_mcp.py                 # full suite, 93 checks, needs Krita
 python test_mcp.py -v              # ...printing every tool result

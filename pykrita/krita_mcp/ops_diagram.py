@@ -111,6 +111,15 @@ def op_list_checkpoints(params):
     return {"checkpoints": _checkpoints()[-int(_arg(params, "limit", 20)) :]}
 
 
+def _same_drawing(doc, meta):
+    if meta["file"]:
+        name = doc.fileName()
+        return bool(name) and os.path.normcase(os.path.abspath(name)) == (
+            os.path.normcase(os.path.abspath(meta["file"]))
+        )
+    return doc.name() == meta["document"]
+
+
 @op("restore_checkpoint", timeout=180.0, mutates=True)
 def op_restore_checkpoint(params):
     ident = str(_req(params, "id"))
@@ -119,7 +128,24 @@ def op_restore_checkpoint(params):
         raise OpError(
             "No checkpoint {0!r}. See list_checkpoints.".format(ident), kind="not_found"
         )
-    doc = resolve_document(_arg(params, "document", meta["document"]))
+    # Restoring discards the open document, so only an exact match will do.
+    wanted = meta["file"] or meta["document"] or "an unnamed document"
+    if params.get("document") is not None:
+        doc = resolve_document(params["document"])
+        if not _same_drawing(doc, meta):
+            raise OpError("That checkpoint was taken of {0}.".format(wanted))
+    else:
+        matches = [
+            d
+            for d in _documents()
+            if _same_drawing(d, meta) and (meta["file"] or not d.fileName())
+        ]
+        if len(matches) != 1:
+            raise OpError(
+                "Open exactly one copy of {0}, or pass document.".format(wanted),
+                kind="not_found",
+            )
+        doc = matches[0]
     undo = _write_checkpoint(doc, "before restoring " + ident)
     original = doc.fileName()
 
@@ -274,9 +300,33 @@ def _arrow_head(tip, tail, size, colour):
     return '<path d="%s" fill=%s stroke="none"/>' % (d, quoteattr(colour))
 
 
-def _connector_svg(doc, entry, start, end):
+def _past(points, label):
+    """Move the first point beyond a label its first segment would cross."""
+    p, q = points[0], points[1]
+    box = label.adjusted(-3, -3, 3, 3)
+    enter, leave = 0.0, 1.0
+    for start, delta, low, high in (
+        (p.x(), q.x() - p.x(), box.left(), box.right()),
+        (p.y(), q.y() - p.y(), box.top(), box.bottom()),
+    ):
+        if delta:
+            near, far = sorted(((low - start) / delta, (high - start) / delta))
+            enter, leave = max(enter, near), min(leave, far)
+        elif not low <= start <= high:
+            return points
+    if enter >= leave or leave >= 1.0:
+        return points
+    moved = QPointF(p.x() + (q.x() - p.x()) * leave, p.y() + (q.y() - p.y()) * leave)
+    return [moved] + points[1:]
+
+
+def _connector_svg(doc, entry, start, end, labels):
     k = 1.0 / _scale_to_px(doc)
     points = _route(start, end, entry["route"])
+    if labels[0] is not None:
+        points = _past(points, labels[0])
+    if labels[1] is not None:
+        points = _past(points[::-1], labels[1])[::-1]
     points = [QPointF(p.x() * k, p.y() * k) for p in points]
     width = entry["width"] * k
     size = max(10.0, entry["width"] * 4.0) * k
@@ -316,7 +366,14 @@ def _draw_connector(doc, node, entry):
     if a is None or b is None:
         return False
     old = _by_name(shapes, entry["id"])
-    svg = _connector_svg(doc, entry, _rect_px(doc, a), _rect_px(doc, b))
+    labels = [
+        None if text is None else _rect_px(doc, text)
+        for text in (
+            _by_name(shapes, entry["from"] + LABEL_SUFFIX),
+            _by_name(shapes, entry["to"] + LABEL_SUFFIX),
+        )
+    ]
+    svg = _connector_svg(doc, entry, _rect_px(doc, a), _rect_px(doc, b), labels)
     position = shapes.index(old) if old is not None else 0
     if old is not None:
         shapes.remove(old)
@@ -429,10 +486,6 @@ def op_transform_shapes(params):
         union = union.united(shape.boundingBox())
     k = 1.0 / _scale_to_px(doc)
     dx, dy = number("dx", 0) * k, number("dy", 0) * k
-    if params.get("x") is not None:
-        dx = number("x", 0) * k - union.x()
-    if params.get("y") is not None:
-        dy = number("y", 0) * k - union.y()
     scale = number("scale", 1)
     sx, sy = number("scale_x", scale), number("scale_y", scale)
     if sx <= 0 or sy <= 0:
@@ -448,6 +501,12 @@ def op_transform_shapes(params):
     change.rotate(angle)
     change.scale(sx, sy)
     change.translate(-anchor.x(), -anchor.y())
+    # x/y say where the result's box starts, whatever the turn or size.
+    box = change.mapRect(union)
+    change = change * QTransform().translate(
+        0 if params.get("x") is None else number("x", 0) * k - box.x(),
+        0 if params.get("y") is None else number("y", 0) * k - box.y(),
+    )
 
     # Icon labels travel with their icon but keep their size.
     labels = []
@@ -493,10 +552,19 @@ def _restyle(element, changes):
         ):
             continue
         top = child is element
-        if "fill" in changes and (top or child.get("fill") is not None):
+
+        def painted(key):
+            # Inside a group, unpainted parts and white details stay as drawn.
+            value = child.get(key)
+            return top or (
+                value is not None
+                and value.lower() not in ("none", "#fff", "#ffffff", "white")
+            )
+
+        if "fill" in changes and painted("fill"):
             child.set("fill", changes["fill"])
             child.attrib.pop("fill-opacity", None)
-        if "stroke" in changes and (top or child.get("stroke") is not None):
+        if "stroke" in changes and painted("stroke"):
             child.set("stroke", changes["stroke"])
             child.set("stroke-opacity", "1")
         if ("stroke" in changes or "stroke_width" in changes) and (
@@ -551,7 +619,9 @@ def op_style_shapes(params):
         # Sizes are written in the shape's own units, so undo its scaling.
         m = shape.absoluteTransformation()
         own = math.sqrt(abs(m.m11() * m.m22() - m.m12() * m.m21())) or 1.0
-        _restyle(element, dict(changes, **{n: "%.3f" % (v / own) for n, v in sizes.items()}))
+        _restyle(
+            element, dict(changes, **{n: "%.3f" % (v / own) for n, v in sizes.items()})
+        )
         plans.append((shapes.index(shape), ET.tostring(root, encoding="unicode")))
 
     for position, svg in plans:
@@ -788,7 +858,7 @@ def op_place_icon(params):
     paint = "".join(
         " %s=%s" % (k_, quoteattr(v))
         for k_, v in root.attrib.items()
-        if k_.startswith(("fill", "stroke", "color", "opacity"))
+        if k_.startswith(("fill", "stroke", "color", "opacity", "style", "font"))
     )
     inner = "".join(
         ET.tostring(child, encoding="unicode")
@@ -808,9 +878,14 @@ def op_place_icon(params):
     added[0].update()
     label = params.get("label")
     if label:
-        size = _as_float(_arg(params, "font_size", 14), "font_size") * k
+        size = (
+            _as_float(
+                _arg(params, "font_size", max(14, round(width * 0.2))), "font_size"
+            )
+            * k
+        )
         body = (
-            '<text id=%s x="%.3f" y="%.3f" font-size="%.3f" text-anchor="middle" font-family="sans-serif" '
+            '<text id=%s x="%.3f" y="%.3f" font-size="%.3f" text-anchor="middle" font-family="Arial" '
             'fill="#000000">%s</text>'
         ) % (
             quoteattr(name + LABEL_SUFFIX),
@@ -850,6 +925,7 @@ def op_import_animation(params):
     if step < 1:
         raise OpError("step must be 1 or more")
     before = {str(n.uniqueId().toString()) for n in doc.rootNode().childNodes()}
+    animated = any(n.animated() for n in doc.rootNode().findChildNodes("", True, True))
     previous = doc.batchmode()
     doc.setBatchmode(True)
     try:
@@ -871,7 +947,11 @@ def op_import_animation(params):
         _arg(params, "set_range", True), "set_range"
     ):
         doc.setFullClipRangeStartTime(min(first, doc.fullClipRangeStartTime()))
-        doc.setFullClipRangeEndTime(last + step - 1)
+        end = last + step - 1
+        # Never cut short an animation that was already there.
+        if animated:
+            end = max(end, doc.fullClipRangeEndTime())
+        doc.setFullClipRangeEndTime(end)
     _refresh(doc)
     if params.get("fps") is not None:
         doc.setFramesPerSecond(_as_int(params["fps"], "fps"))
@@ -1005,7 +1085,12 @@ def op_inspect_dialog(params):
 
 def _set_control(widget, value):
     qt = QtWidgets
+    if not widget.isEnabled():
+        raise OpError("That control is disabled.")
     if isinstance(widget, qt.QAbstractButton):
+        # A push button may open a modal window; only `button` defers safely.
+        if not widget.isCheckable():
+            raise OpError("Press that button with `button`, not `set`.")
         if widget.isChecked() != _as_bool(value, "value"):
             widget.click()
     elif isinstance(widget, qt.QComboBox):
@@ -1046,6 +1131,8 @@ def op_answer_dialog(params):
         and (w.text().replace("&", "").lower() == wanted or str(i) == wanted)
     ]
     if matches:
+        if not matches[0].isEnabled():
+            raise OpError("Button {0!r} is disabled.".format(button))
         _when_idle(matches[0].click)
     elif wanted in ("accept", "reject") and hasattr(dialog, wanted):
         _when_idle(getattr(dialog, wanted))

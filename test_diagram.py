@@ -276,6 +276,48 @@ check(
     colours,
 )
 
+# connectors stay clear of labels
+call("create_layer", document=DOC, name="stack", type="vectorlayer")
+for icon, y, name in (("switch", 20, "top"), ("server", 320, "bottom")):
+    call("place_icon", document=DOC, layer="stack", icon=icon, x=300, y=y, width=80,
+         label=name, name=name)
+for ends in (("top", "bottom"), ("bottom", "top")):
+    call("connect_shapes", document=DOC, layer="stack", arrow="both",
+         **{"from": ends[0], "to": ends[1]})
+crossed = call("layout_check", document=DOC, layer="stack")
+check("connectors skip labels",
+      not [p for p in crossed["problems"] if p["problem"] == "line_through_text"], crossed)
+
+# review fixes
+call("create_layer", document=DOC, name="rev", type="vectorlayer")
+call("add_svg", document=DOC, layer="rev", svg='<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600"><rect id="turn" x="10" y="10" width="200" height="50" fill="#ff0000"/><g id="mix"><rect x="10" y="200" width="40" height="40" fill="#ff0000"/><path d="M60 200 l20 40 20 -40" fill="none" stroke="#000000"/><rect x="20" y="210" width="10" height="10" fill="#ffffff"/></g></svg>')
+
+
+def box(name):
+    return next(s for s in call("list_shapes", document=DOC, layer="rev")["shapes"]
+                if s["name"] == name)["bounds"]
+
+
+call("transform_shapes", document=DOC, layer="rev", shapes=["turn"], x=300, y=300, rotate=90)
+placed = box("turn")
+check("rotated shape starts at x, y",
+      abs(placed["x"] - 300) < 3 and abs(placed["y"] - 300) < 3, placed)
+call("style_shapes", document=DOC, layer="rev", shapes=["mix"], fill="#00ff00")
+kept = call(
+    "run_python",
+    code="d=Krita.instance().activeDocument()\n"
+    "n=d.nodeByName('rev'); result=[s.toSvg() for s in n.shapes() if s.name()=='mix'][0]",
+)["result"].lower()
+check("recolour keeps white and unfilled parts",
+      "#00ff00" in kept and "#ffffff" in kept and 'fill="none"' in kept, kept)
+other = "diag-rev-other"
+mark = call("checkpoint", document=DOC)["id"]
+call("create_document", name=other, width=50, height=50)
+check("restore refuses another document",
+      refused("restore_checkpoint", id=mark, document=other))
+call("close_document", document=other, discard_changes=True)
+
+
 # menus and dialogs
 found = call("list_actions", query="imagesize")
 check(

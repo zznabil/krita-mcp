@@ -27,7 +27,7 @@ import tools_art
 import tools_diagram
 
 SERVER_NAME = "krita"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 PREFERRED_PROTOCOL = "2025-06-18"
@@ -1045,6 +1045,10 @@ def drop_optional_nulls(schema, value):
     return value
 
 
+# Set once this session has imported animation frames.
+_frames_changed = False
+
+
 def call_tool(name, arguments):
     spec = TOOLS_BY_NAME.get(name)
     if spec is None:
@@ -1075,7 +1079,14 @@ def call_tool(name, arguments):
         except ValueError as exc:
             raise BridgeError("invalid_request", str(exc))
 
+    global _frames_changed
+    # Krita crashes if an animated document closes straight after its frames
+    # change. Only its own idle event loop settles that, so wait out here.
+    if op == "close_document" and _frames_changed:
+        time.sleep(2.0)
     result = BRIDGE.call(op, args)
+    if op == "import_animation":
+        _frames_changed = True
 
     if op == "run_python" and not result.get("ok"):
         raise BridgeError(

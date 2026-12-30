@@ -201,6 +201,151 @@ def placing_and_transforms(client, tmp):
     OPENED.append(doc)
 
 
+def gaps(client, tmp):
+    """Non-RGBA/U8 placing, group transforms, warp, user-error handling."""
+    section("other colour spaces")
+    png = os.path.join(tmp, "m.png")
+    with open(png, "wb") as handle:
+        handle.write(test_mcp._tiny_png())
+    for doc, model, depth in (("art-test-cmyk", "CMYKA", "U8"),
+                              ("art-test-u16", "RGBA", "U16")):
+        client.ok("create_document", {"name": doc, "width": 100, "height": 80,
+                                      "color_model": model,
+                                      "color_depth": depth})
+        OPENED.append(doc)
+        got, _ = client.ok("place_image", {
+            "document": doc, "path": png, "x": 10, "y": 20, "width": 30,
+            "height": 30, "name": "img"})
+        info = run(client, _find(doc) + (
+            "d.waitForDone()\nn = d.nodeByName('img')\n"
+            "r = n.bounds()\n"
+            "result = [n.colorModel(), n.colorDepth(), "
+            "[r.x(), r.y(), r.width(), r.height()], "
+            "list(bytes(n.pixelData(25, 35, 1, 1)))]"))
+        check("place_image keeps the {0}/{1} colour space and position"
+              .format(model, depth),
+              info[:3] == [model, depth, [10, 20, 30, 30]], str(info))
+        data = info[3]
+        if depth == "U16":
+            good = data == [255, 255, 0, 0, 255, 255, 255, 255]
+        else:  # C, M, Y, K, A: magenta is mostly M ink
+            good = data[4] == 255 and data[1] > 150 and data[2] < 100
+        check("place_image keeps the colour in {0}/{1}".format(model, depth),
+              good, str(data))
+
+    section("group transform and warp")
+    doc = "art-test-group"
+    new_doc(client, doc)
+    OPENED.append(doc)
+    client.ok("create_layer", {"document": doc, "name": "g", "type": "grouplayer"})
+    for name, x in (("left", 100), ("right", 140)):
+        client.ok("create_layer", {"document": doc, "name": name,
+                                   "parent": "g"})
+        client.ok("draw", {"document": doc, "layer": "g/" + name, "commands": [
+            {"type": "fill_rect", "x": x, "y": 80, "w": 20, "h": 20,
+             "color": "#ff0000"}]})
+
+    def group(**args):
+        got, _ = client.ok("transform_layer",
+                           dict(args, document=doc, layer="g"))
+        a = got["after"]
+        return [a["x"], a["y"], a["width"], a["height"]]
+
+    got = group(dx=10, dy=5)
+    check("moving a group moves both children",
+          got == [110, 85, 60, 20]
+          and pixel(client, doc, 115, 90) == [255, 0, 0, 255]
+          and pixel(client, doc, 155, 90) == [255, 0, 0, 255]
+          and pixel(client, doc, 102, 82) == [255, 255, 255, 255], str(got))
+    got = group(scale=2)
+    check("scaling a group scales its content", near(got, [80, 75, 120, 40]),
+          str(got))
+    got = group(rotate=90)
+    check("rotating a group turns its content", near(got, [120, 35, 40, 120]),
+          str(got))
+
+    run(client, _find(doc) + (
+        "g = d.nodeByName('g')\n"
+        "p = d.createNode('src', 'paintlayer'); g.addChildNode(p, None)\n"
+        "p.setPixelData(bytes([0, 0, 255, 255]) * 100, 10, 150, 10, 10)\n"
+        "d.refreshProjection(); d.waitForDone()\n"
+        "g.addChildNode(d.createCloneLayer('copy', p), None)\n"
+        "d.refreshProjection(); d.waitForDone()"))
+    group(dx=30)
+    xs = run(client, _find(doc) + (
+        "d.refreshProjection(); d.waitForDone()\n"
+        "result = [d.nodeByName(n).bounds().x() for n in ('src', 'copy')]"))
+    check("a clone in a moved group moves once", xs == [40, 40], str(xs))
+    client.ok("set_layer", {"document": doc, "layer": "g/src", "locked": True})
+    reply = client.call("transform_layer",
+                        {"document": doc, "layer": "g", "dx": 5})
+    check("a group with a locked layer inside is refused",
+          reply.get("isError") is True, str(reply)[:200])
+
+    new_layer(client, doc, "masked", (200, 20, 40, 40), "#00ff00")
+    client.ok("set_selection", {"document": doc, "mode": "rect", "x": 200,
+                                "y": 20, "width": 20, "height": 40})
+    client.ok("create_layer", {"document": doc, "name": "half",
+                               "type": "transparencymask", "parent": "masked"})
+    run(client, _find(doc) + "from krita import Selection\n"
+        "s = Selection()\ns.select(0, 0, d.width(), d.height(), 255)\n"
+        "d.setSelection(s)")
+    client.ok("transform_layer", {"document": doc, "layer": "masked",
+                                  "dx": 0, "dy": 100})
+    check("moving a layer takes its mask along",
+          pixel(client, doc, 210, 140) == [0, 255, 0, 255]
+          and pixel(client, doc, 230, 140) == [255, 255, 255, 255],
+          str((pixel(client, doc, 210, 140), pixel(client, doc, 230, 140))))
+
+    new_layer(client, doc, "sheet", (20, 20, 60, 60), "#0000ff")
+    client.ok("warp_layer", {"document": doc, "layer": "sheet",
+                             "moves": [[50, 20, 50, 2]]})
+    bulge = pixel(client, doc, 50, 8)
+    beside = pixel(client, doc, 22, 8)
+    check("warp drags the pinned edge without moving the corners",
+          bulge == [0, 0, 255, 255] and beside == [255, 255, 255, 255],
+          str((bulge, beside)))
+    own = run(client, _find(doc) + (
+        "r = d.nodeByName('sheet').bounds()\nresult = [r.y(), r.height()]"))
+    path = os.path.join(tmp, "art-test-warp.kra")
+    client.ok("save_document", {"document": doc, "path": path})
+    OPENED.remove(doc)
+    close(client, doc)
+    client.ok("open_document", {"path": path})
+    doc = "art-test-warp.kra"
+    OPENED.append(doc)
+    check("warp survives save and reopen",
+          pixel(client, doc, 50, 8) == [0, 0, 255, 255], str(own))
+
+    section("refusals leave nothing behind")
+
+    def refused(tool, **args):
+        return client.call(tool, dict(args, document=doc)).get("isError") is True
+
+    def layers():
+        return run(client, _find(doc) + (
+            "result = [n.name() for n in d.rootNode().childNodes()]"))
+
+    before = layers()
+    check("huge requests are refused",
+          refused("place_image", path=png, width=50000, height=50000)
+          and refused("transform_layer", layer="sheet", scale=1000)
+          and refused("paint_stroke", layer="sheet",
+                      points=[[0, 0, 1], [1e9, 0, 1]])
+          and refused("paint_stroke", layer="sheet", opacity=50,
+                      points=[[0, 0, 5]]))
+    client.ok("set_layer", {"document": doc, "layer": "sheet", "locked": True})
+    check("locked layers are refused",
+          refused("paint_stroke", layer="sheet", points=[[1, 1], [9, 9]])
+          and refused("transform_layer", layer="sheet", dx=1)
+          and refused("warp_layer", layer="sheet", moves=[[1, 1, 2, 2]])
+          and refused("set_layer_style", layer="sheet", outline={})
+          and refused("add_adjustment", filter="invert", kind="mask",
+                      layer="sheet"))
+    check("refused calls create no layers", layers() == before,
+          str((before, layers())))
+
+
 def selections(client):
     section("selections")
     doc = "art-test-sel"
@@ -376,6 +521,59 @@ def _tiff_tags(path):
     return tags
 
 
+def _jpeg_shape(path):
+    """(width, height, components) from the JPEG frame header."""
+    with open(path, "rb") as handle:
+        data = handle.read()
+    at = 2
+    while at < len(data):
+        marker = data[at + 1]
+        if marker in (0xC0, 0xC1, 0xC2):
+            height, width, count = struct.unpack(">HHB", data[at + 5:at + 10])
+            return width, height, count
+        at += 2 + struct.unpack(">H", data[at + 2:at + 4])[0]
+
+
+def _unpack_bits(data):
+    out, at = bytearray(), 0
+    while at < len(data):
+        n = data[at]
+        if n < 128:
+            out += data[at + 1:at + 2 + n]
+            at += 2 + n
+        else:
+            if n > 128:
+                out += data[at + 1:at + 2] * (257 - n)
+            at += 2
+    return out
+
+
+def _psd_pixel(path, x, y):
+    """((channels, height, width, depth, mode), bytes of one composite pixel)."""
+    with open(path, "rb") as handle:
+        data = handle.read()
+    shape = struct.unpack(">HIIHH", data[12:26])
+    channels, height, width = shape[:3]
+    at = 26
+    for _ in range(3):  # colour mode data, resources, layers
+        at += 4 + struct.unpack(">I", data[at:at + 4])[0]
+    packed = struct.unpack(">H", data[at:at + 2])[0]
+    at += 2
+    values = []
+    if packed:
+        counts = struct.unpack(">%dH" % (channels * height),
+                               data[at:at + 2 * channels * height])
+        at += 2 * channels * height
+        for channel in range(channels):
+            row = channel * height + y
+            start = at + sum(counts[:row])
+            values.append(_unpack_bits(data[start:start + counts[row]])[x])
+    else:
+        for channel in range(channels):
+            values.append(data[at + (channel * height + y) * width + x])
+    return shape, values
+
+
 def cmyk(client, tmp):
     section("CMYK export")
     path = os.path.join(tmp, "print.tif")
@@ -392,6 +590,27 @@ def cmyk(client, tmp):
           model == "RGBA"
           and len(after["documents"]) == len(before["documents"]),
           str((model, len(after["documents"]))))
+    jpg = os.path.join(tmp, "print.jpg")
+    client.ok("export_cmyk", {"document": MAIN, "path": jpg})
+    check("JPEG has four ink channels at the canvas size",
+          _jpeg_shape(jpg) == (300, 200, 4), str(_jpeg_shape(jpg)))
+    seen = run(client, (
+        "i = QImage({0!r})\nresult = [list(QColor(i.pixel(x, y)).getRgb()[:3]) "
+        "for x, y in ((100, 30), (280, 190))]").format(jpg))
+    check("JPEG shows the red stroke on white",
+          seen[0][0] > 180 and seen[0][1] < 90 and seen[0][2] < 90
+          and min(seen[1]) > 235, str(seen))
+    psd = os.path.join(tmp, "print.psd")
+    client.ok("export_cmyk", {"document": MAIN, "path": psd})
+    shape, stroke = _psd_pixel(psd, 100, 30)
+    _shape, paper = _psd_pixel(psd, 280, 190)
+    check("PSD is CMYK at the canvas size",
+          shape[0] >= 4 and shape[1:] == (200, 300, 8, 4), str(shape))
+    # PSD stores ink inverted: 0 is full ink.
+    check("PSD inks match the red stroke and white paper",
+          stroke[1] < 80 and stroke[2] < 80 and stroke[0] > 180
+          and min(paper[:4]) > 235, str((stroke, paper)))
+
     result = client.call("export_cmyk", {"document": MAIN, "path": path})
     check("export refuses to overwrite silently",
           result.get("isError") is True)
@@ -409,6 +628,7 @@ def main():
         sections = {
             "brushes": lambda: painting(client, tmp),
             "transforms": lambda: placing_and_transforms(client, tmp),
+            "gaps": lambda: gaps(client, tmp),
             "selections": lambda: selections(client),
             "adjustments": lambda: adjustments(client, tmp),
             "styles": lambda: styles(client, tmp),

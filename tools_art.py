@@ -64,6 +64,20 @@ def build(tool, DOCUMENT_PROP, LAYER_PROP):
              "bottom-left. Resamples pixels (not undoable).",
              on_layer(corners=points()),
              required=["corners"]),
+        tool("warp_layer",
+             "Non-destructively warp a paint or group layer: each move is "
+             "[from_x, from_y, to_x, to_y] in canvas pixels. Adds a transform "
+             "mask; delete it to undo.",
+             on_layer(
+                 moves={"type": "array", "items": {
+                     "type": "array", "items": number,
+                     "minItems": 4, "maxItems": 4}},
+                 mode={"type": "string",
+                       "enum": ["rigid", "similitude", "affine"]},
+                 pin_corners=dict(boolean, description=(
+                     "Hold the content's corners still; default true.")),
+                 name=string),
+             required=["moves"]),
         tool("select_shape",
              "Select an ellipse (x, y, width, height), a polygon (points) or "
              "pixels by colour (`color` or `at`, with `tolerance`; all matching "

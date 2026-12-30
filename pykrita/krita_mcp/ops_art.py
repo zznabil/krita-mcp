@@ -46,38 +46,74 @@ def _settle(doc):
     _refresh(doc)
 
 
+# Guards against requests that would exhaust Krita's memory or freeze its UI.
+MAX_COORD = 100000
+MAX_PIXELS = 100 * 1000 * 1000
+MAX_SEGMENTS = 5000
+
+
+def _number(value, key):
+    number = _as_float(value, key)
+    if not -MAX_COORD <= number <= MAX_COORD:  # also rejects NaN and inf
+        raise OpError("{0} must be between -{1} and {1}".format(key, MAX_COORD))
+    return number
+
+
+def _check_area(width, height):
+    if width > 30000 or height > 30000 or width * height > MAX_PIXELS:
+        raise OpError(
+            "The result would be {0}x{1} pixels, too large for Krita "
+            "to handle safely.".format(int(width), int(height))
+        )
+
+
+def _unlocked(node):
+    if node.locked():
+        raise OpError(
+            "Layer {0!r} is locked; unlock it with set_layer first.".format(node.name())
+        )
+
+
 def _points(params, key, minimum, pressure=False):
     raw = _req(params, key)
     sizes = (2, 3) if pressure else (2,)
-    if (not isinstance(raw, (list, tuple)) or len(raw) < minimum
-            or len(raw) > 5000):
+    if not isinstance(raw, (list, tuple)) or len(raw) < minimum or len(raw) > 5000:
         raise OpError("{0} needs between {1} and 5000 points".format(key, minimum))
     out = []
     for i, item in enumerate(raw):
         if not isinstance(item, (list, tuple)) or len(item) not in sizes:
-            raise OpError("{0}[{1}] must be [x, y{2}]".format(
-                key, i, "] or [x, y, pressure" if pressure else ""))
-        out.append(tuple(_as_float(v, key) for v in item))
+            raise OpError(
+                "{0}[{1}] must be [x, y{2}]".format(
+                    key, i, "] or [x, y, pressure" if pressure else ""
+                )
+            )
+        out.append(tuple(_number(v, key) for v in item))
     return out
 
 
 def _editable(node, types=("paintlayer",)):
-    if node.locked():
-        raise OpError("Layer {0!r} is locked; unlock it with set_layer first."
-                      .format(node.name()))
+    _unlocked(node)
     if node.type() not in types:
-        raise OpError("Layer {0!r} is a {1}; this needs a {2}.".format(
-            node.name(), node.type(), " or ".join(types)))
+        raise OpError(
+            "Layer {0!r} is a {1}; this needs a {2}.".format(
+                node.name(), node.type(), " or ".join(types)
+            )
+        )
 
 
 def _rect_dict(rect):
-    return {"x": rect.x(), "y": rect.y(),
-            "width": rect.width(), "height": rect.height()}
+    return {
+        "x": rect.x(),
+        "y": rect.y(),
+        "width": rect.width(),
+        "height": rect.height(),
+    }
 
 
 # --------------------------------------------------------------------------
 # brush strokes
 # --------------------------------------------------------------------------
+
 
 @op("list_brush_presets", timeout=30.0)
 def op_list_brush_presets(params):
@@ -91,15 +127,22 @@ def _find_preset(name):
     if name in presets:
         return name, presets[name]
     low = name.lower()
-    hits = [n for n in presets if n.lower() == low] or \
-           [n for n in presets if low in n.lower()]
+    hits = [n for n in presets if n.lower() == low] or [
+        n for n in presets if low in n.lower()
+    ]
     if len(hits) == 1:
         return hits[0], presets[hits[0]]
     if hits:
-        raise OpError("Brush preset {0!r} is ambiguous: {1}".format(
-            name, ", ".join(sorted(hits)[:20])), kind="ambiguous")
-    raise OpError("No brush preset matches {0!r}. Call list_brush_presets."
-                  .format(name), kind="not_found")
+        raise OpError(
+            "Brush preset {0!r} is ambiguous: {1}".format(
+                name, ", ".join(sorted(hits)[:20])
+            ),
+            kind="ambiguous",
+        )
+    raise OpError(
+        "No brush preset matches {0!r}. Call list_brush_presets.".format(name),
+        kind="not_found",
+    )
 
 
 def _spline(points, step=6.0):
@@ -167,9 +210,31 @@ def op_paint_stroke(params):
         window.addView(doc)
     view = window.activeView()
 
-    old = (view.currentBrushPreset(), view.brushSize(), view.paintingOpacity(),
-           view.foregroundColor(), view.eraserMode(), view.disablePressure(),
-           view.currentBlendingMode())
+    pressured = any(len(p) == 3 for p in points)
+    if pressured:
+        points = [p if len(p) == 3 else (p[0], p[1], 1.0) for p in points]
+        if any(not 0 <= p[2] <= 1 for p in points):
+            raise OpError("pressure must be between 0 and 1")
+    if pressured and len(points) > 1:
+        step = 8.0 if smooth else 24.0
+        length = sum(
+            math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(points, points[1:])
+        )
+        if length / step > MAX_SEGMENTS:
+            raise OpError(
+                "A pressure stroke this long needs too many segments; "
+                "split it, or drop the pressures."
+            )
+
+    old = (
+        view.currentBrushPreset(),
+        view.brushSize(),
+        view.paintingOpacity(),
+        view.foregroundColor(),
+        view.eraserMode(),
+        view.disablePressure(),
+        view.currentBlendingMode(),
+    )
     if opacity < 100:
         imaging.require_pixel_ops(node)
     temp = None
@@ -187,8 +252,9 @@ def op_paint_stroke(params):
         view.setCurrentBlendingMode("normal")
         if color is not None:
             managed = ManagedColor("RGBA", "U8", "")
-            managed.setComponents([color.blueF(), color.greenF(),
-                                   color.redF(), color.alphaF()])
+            managed.setComponents(
+                [color.blueF(), color.greenF(), color.redF(), color.alphaF()]
+            )
             view.setForeGroundColor(managed)
 
         target = node
@@ -200,23 +266,28 @@ def op_paint_stroke(params):
             _settle(doc)
             target = temp
 
-        pressured = any(len(p) == 3 for p in points)
         if len(points) == 1:
             x, y = int(round(points[0][0])), int(round(points[0][1]))
             pressure = points[0][2] if pressured else 1.0
             # Krita draws nothing for a zero-length line, so span one pixel.
-            target.paintLine(QPointF(x, y).toPoint(), QPointF(x + 1, y).toPoint(),
-                             pressure, pressure, "ForegroundColor")
+            target.paintLine(
+                QPointF(x, y).toPoint(),
+                QPointF(x + 1, y).toPoint(),
+                pressure,
+                pressure,
+                "ForegroundColor",
+            )
             segments = 1
         elif pressured:
-            full = [p if len(p) == 3 else (p[0], p[1], 1.0) for p in points]
-            if any(not 0 <= p[2] <= 1 for p in full):
-                raise OpError("pressure must be between 0 and 1")
-            chain = _subdivide(full, smooth, 8.0 if smooth else 24.0)
+            chain = _subdivide(points, smooth, step)
             for a, b in zip(chain, chain[1:]):
-                target.paintLine(QPointF(a[0], a[1]).toPoint(),
-                                 QPointF(b[0], b[1]).toPoint(),
-                                 a[2], b[2], "ForegroundColor")
+                target.paintLine(
+                    QPointF(a[0], a[1]).toPoint(),
+                    QPointF(b[0], b[1]).toPoint(),
+                    a[2],
+                    b[2],
+                    "ForegroundColor",
+                )
             segments = len(chain) - 1
         else:
             path = QPainterPath()
@@ -232,13 +303,15 @@ def op_paint_stroke(params):
         _settle(doc)
 
         if temp is not None:
-            rect = temp.bounds().intersected(QRect(0, 0, doc.width(),
-                                                   doc.height()))
+            rect = temp.bounds().intersected(QRect(0, 0, doc.width(), doc.height()))
             if not rect.isEmpty():
                 base = imaging.read_node_image(node, rect).convertToFormat(
-                    QImage.Format_ARGB32_Premultiplied)
+                    QImage.Format_ARGB32_Premultiplied
+                )
                 painter = QPainter(base)
                 painter.setOpacity(opacity / 100.0)
+                if node.alphaLocked():
+                    painter.setCompositionMode(QPainter.CompositionMode_SourceAtop)
                 painter.drawImage(0, 0, imaging.read_node_image(temp, rect))
                 painter.end()
                 imaging.write_node_image(node, rect, base)
@@ -254,19 +327,28 @@ def op_paint_stroke(params):
         view.setCurrentBlendingMode(old[6])
     _settle(doc)
 
-    result = {"painted": True, "layer": node.name(), "preset": preset_name,
-              "size": used_size, "opacity": opacity, "segments": segments,
-              "undoable": opacity >= 100}
+    result = {
+        "painted": True,
+        "layer": node.name(),
+        "preset": preset_name,
+        "size": used_size,
+        "opacity": opacity,
+        "segments": segments,
+        "undoable": opacity >= 100,
+    }
     if pressured and len(points) > 1:
-        result["note"] = ("Pressure is simulated by chaining short line "
-                          "strokes; whether it changes width or opacity "
-                          "depends on the preset.")
+        result["note"] = (
+            "Pressure is simulated by chaining short line "
+            "strokes; whether it changes width or opacity "
+            "depends on the preset."
+        )
     return result
 
 
 # --------------------------------------------------------------------------
 # place an image file
 # --------------------------------------------------------------------------
+
 
 @op("place_image", timeout=180.0, mutates=True)
 def op_place_image(params):
@@ -276,41 +358,46 @@ def op_place_image(params):
         raise OpError("No such file: {0}".format(path), kind="not_found")
     image = QImage(path)
     if image.isNull():
-        raise OpError("Qt cannot decode {0} as an image (PNG, JPEG, BMP, GIF, "
-                      "TIFF, WEBP...).".format(path))
-    x = _as_int(_arg(params, "x", 0), "x")
-    y = _as_int(_arg(params, "y", 0), "y")
-    scale = _as_float(_arg(params, "scale", 1), "scale")
+        raise OpError(
+            "Qt cannot decode {0} as an image (PNG, JPEG, BMP, GIF, "
+            "TIFF, WEBP...).".format(path)
+        )
+    x = int(round(_number(_arg(params, "x", 0), "x")))
+    y = int(round(_number(_arg(params, "y", 0), "y")))
+    scale = _number(_arg(params, "scale", 1), "scale")
     width, height = params.get("width"), params.get("height")
     if width is not None or height is not None:
         # One side given keeps the aspect ratio.
-        w = _as_int(width, "width") if width is not None else None
-        h = _as_int(height, "height") if height is not None else None
+        w = int(round(_number(width, "width"))) if width is not None else None
+        h = int(round(_number(height, "height"))) if height is not None else None
         if w is None:
             w = int(round(image.width() * h / float(image.height())))
         if h is None:
             h = int(round(image.height() * w / float(image.width())))
     else:
-        w, h = (int(round(image.width() * scale)),
-                int(round(image.height() * scale)))
-    if not (0 < w <= 20000 and 0 < h <= 20000):
-        raise OpError("The placed size {0}x{1} is out of range".format(w, h))
+        w, h = (int(round(image.width() * scale)), int(round(image.height() * scale)))
+    if w <= 0 or h <= 0:
+        raise OpError("The placed size {0}x{1} must be positive".format(w, h))
+    _check_area(w, h)
     if (w, h) != (image.width(), image.height()):
-        image = image.scaled(w, h, Qt.IgnoreAspectRatio,
-                             Qt.SmoothTransformation)
+        image = image.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
 
     name = str(_arg(params, "name", os.path.splitext(os.path.basename(path))[0]))
     node = doc.createNode(name, "paintlayer")
     _insert_node(doc.rootNode(), node, 0)
-    convert = not imaging.supports_pixel_ops(node)
-    if convert:
-        node.setColorSpace("RGBA", "U8", "sRGB-elle-V2-srgbtrc.icc")
-        doc.waitForDone()
-    imaging.write_node_image(node, QRect(x, y, w, h),
-                             image.convertToFormat(QImage.Format_ARGB32))
-    if convert:
-        node.setColorSpace(doc.colorModel(), doc.colorDepth(),
-                           doc.colorProfile())
+    try:
+        convert = not imaging.supports_pixel_ops(node)
+        if convert:
+            node.setColorSpace("RGBA", "U8", "sRGB-elle-V2-srgbtrc.icc")
+            doc.waitForDone()
+        imaging.write_node_image(
+            node, QRect(x, y, w, h), image.convertToFormat(QImage.Format_ARGB32)
+        )
+        if convert:
+            node.setColorSpace(doc.colorModel(), doc.colorDepth(), doc.colorProfile())
+    except Exception:
+        node.remove()  # never leave a half-made layer behind
+        raise
     doc.setActiveNode(node)
     _settle(doc)
     result = _describe(doc, node)
@@ -322,34 +409,70 @@ def op_place_image(params):
 # layer transforms
 # --------------------------------------------------------------------------
 
+
+def _descendants(node):
+    for child in node.childNodes():
+        yield child
+        yield from _descendants(child)
+
+
+def _move(node, dx, dy, inside=None):
+    """Offset a node and its masks. Krita ignores move() on a group itself,
+    so groups move by moving everything inside them."""
+    if inside is None:
+        inside = {n.uniqueId().toString() for n in _descendants(node)}
+    # A clone follows its source, so moving both would move it twice.
+    follows = (
+        node.type() == "clonelayer"
+        and node.sourceNode().uniqueId().toString() in inside
+    )
+    if node.type() != "grouplayer" and not follows:
+        position = node.position()
+        node.move(position.x() + dx, position.y() + dy)
+    for child in node.childNodes():
+        if child.type() != "transformmask":  # holds canvas coordinates
+            _move(child, dx, dy, inside)
+
+
 @op("transform_layer", timeout=180.0, mutates=True)
 def op_transform_layer(params):
     doc = resolve_document(params.get("document"))
     node = resolve_node(doc, params.get("layer"))
     _editable(node, ("paintlayer", "grouplayer"))
-    scale = _as_float(_arg(params, "scale", 1), "scale")
-    sx = _as_float(_arg(params, "scale_x", scale), "scale_x")
-    sy = _as_float(_arg(params, "scale_y", scale), "scale_y")
+    locked = next((n for n in _descendants(node) if n.locked()), None)
+    if locked is not None:
+        raise OpError("Layer {0!r} inside it is locked.".format(locked.name()))
+    scale = _number(_arg(params, "scale", 1), "scale")
+    sx = _number(_arg(params, "scale_x", scale), "scale_x")
+    sy = _number(_arg(params, "scale_y", scale), "scale_y")
     if not (0 < sx <= 100 and 0 < sy <= 100):
         raise OpError("scale factors must be above 0 and at most 100")
-    angle = _as_float(_arg(params, "rotate", 0), "rotate")
-    shx = _as_float(_arg(params, "shear_x", 0), "shear_x")
-    shy = _as_float(_arg(params, "shear_y", 0), "shear_y")
+    angle = _number(_arg(params, "rotate", 0), "rotate")
+    shx = _number(_arg(params, "shear_x", 0), "shear_x")
+    shy = _number(_arg(params, "shear_y", 0), "shear_y")
     if abs(shx) >= 80 or abs(shy) >= 80:
         raise OpError("shear angles must be within +/-80 degrees")
-    move = [params.get(k) for k in ("x", "y", "dx", "dy")]
+    move = [
+        None if params.get(k) is None else int(round(_number(params[k], k)))
+        for k in ("x", "y", "dx", "dy")
+    ]
     if (sx, sy, angle, shx, shy) == (1, 1, 0, 0, 0) and move == [None] * 4:
         raise OpError("Nothing to do: pass x/y, dx/dy, scale, rotate or shear.")
     before = node.bounds()
     if before.isEmpty():
         raise OpError("Layer {0!r} is empty.".format(node.name()))
+    if (sx, sy) != (1, 1):  # moving or turning needs no bigger picture
+        _check_area(before.width() * sx, before.height() * sy)
 
     if (sx, sy) != (1, 1):
         rect = node.bounds()
-        centre = QPointF(rect.x() + rect.width() / 2.0,
-                         rect.y() + rect.height() / 2.0)
-        node.scaleNode(centre, max(1, int(round(rect.width() * sx))),
-                       max(1, int(round(rect.height() * sy))), "Bicubic")
+        centre = QPointF(rect.x() + rect.width() / 2.0, rect.y() + rect.height() / 2.0)
+        node.scaleNode(
+            centre,
+            max(1, int(round(rect.width() * sx))),
+            max(1, int(round(rect.height() * sy))),
+            "Bicubic",
+        )
         _settle(doc)
     if (shx, shy) != (0, 0):
         node.shearNode(shx, shy)
@@ -358,18 +481,17 @@ def op_transform_layer(params):
         node.rotateNode(math.radians(angle))
         _settle(doc)
     if move != [None] * 4:
+        x, y, dx, dy = move
         rect = node.bounds()
-        dx = _as_int(_arg(params, "dx", 0), "dx")
-        dy = _as_int(_arg(params, "dy", 0), "dy")
-        if params.get("x") is not None:
-            dx += _as_int(params["x"], "x") - rect.x()
-        if params.get("y") is not None:
-            dy += _as_int(params["y"], "y") - rect.y()
-        position = node.position()
-        node.move(position.x() + dx, position.y() + dy)
+        dx = (dx or 0) + (0 if x is None else x - rect.x())
+        dy = (dy or 0) + (0 if y is None else y - rect.y())
+        _move(node, dx, dy)
         _settle(doc)
-    return {"layer": node.name(), "before": _rect_dict(before),
-            "after": _rect_dict(node.bounds())}
+    return {
+        "layer": node.name(),
+        "before": _rect_dict(before),
+        "after": _rect_dict(node.bounds()),
+    }
 
 
 @op("perspective_layer", timeout=180.0, mutates=True)
@@ -380,8 +502,10 @@ def op_perspective_layer(params):
     imaging.require_pixel_ops(node)
     corners = _points(params, "corners", 4)
     if len(corners) != 4:
-        raise OpError("corners must be exactly four points: top-left, "
-                      "top-right, bottom-right, bottom-left")
+        raise OpError(
+            "corners must be exactly four points: top-left, "
+            "top-right, bottom-right, bottom-left"
+        )
     turns = []
     for i in range(4):
         a, b, c = corners[i], corners[(i + 1) % 4], corners[(i + 2) % 4]
@@ -395,21 +519,23 @@ def op_perspective_layer(params):
     out_rect = QRect(int(math.floor(min(xs))), int(math.floor(min(ys))), 1, 1)
     out_rect.setRight(int(math.ceil(max(xs))) - 1)
     out_rect.setBottom(int(math.ceil(max(ys))) - 1)
-    if out_rect.width() > 20000 or out_rect.height() > 20000:
-        raise OpError("corners span more than 20000 pixels")
+    _check_area(out_rect.width(), out_rect.height())
 
     source = imaging.read_node_image(node, rect)
     w, h = rect.width(), rect.height()
     matrix = QTransform()
     ok = QTransform.quadToQuad(
         QPolygonF([QPointF(0, 0), QPointF(w, 0), QPointF(w, h), QPointF(0, h)]),
-        QPolygonF([QPointF(x - out_rect.x(), y - out_rect.y())
-                   for x, y in corners]),
-        matrix)
+        QPolygonF([QPointF(x - out_rect.x(), y - out_rect.y()) for x, y in corners]),
+        matrix,
+    )
     if not ok:
         raise OpError("Those corners do not define a perspective transform.")
-    out = QImage(out_rect.width(), out_rect.height(),
-                 QImage.Format_ARGB32_Premultiplied)
+    out = QImage(
+        out_rect.width(), out_rect.height(), QImage.Format_ARGB32_Premultiplied
+    )
+    if out.isNull():
+        raise OpError("Not enough memory for the warped image.")
     out.fill(QColor(0, 0, 0, 0))
     painter = QPainter(out)
     painter.setRenderHint(QPainter.Antialiasing, True)
@@ -423,14 +549,84 @@ def op_perspective_layer(params):
     imaging.write_node_image(node, rect, blank)
     imaging.write_node_image(node, out_rect, out)
     _settle(doc)
-    return {"layer": node.name(), "before": _rect_dict(rect),
-            "after": _rect_dict(node.bounds()),
-            "note": "Pixels were resampled directly; this is not undoable."}
+    return {
+        "layer": node.name(),
+        "before": _rect_dict(rect),
+        "after": _rect_dict(node.bounds()),
+        "note": "Pixels were resampled directly; this is not undoable.",
+    }
+
+
+def _xml_points(tag, points):
+    items = "".join(
+        '<item_{0} type="pointf" x="{1}" y="{2}"/>'.format(i, x, y)
+        for i, (x, y) in enumerate(points)
+    )
+    return '<{0} type="array">{1}</{0}>'.format(tag, items)
+
+
+@op("warp_layer", timeout=180.0, mutates=True)
+def op_warp_layer(params):
+    doc = resolve_document(params.get("document"))
+    node = resolve_node(doc, params.get("layer"))
+    _editable(node, ("paintlayer", "grouplayer"))
+    kind = str(_arg(params, "mode", "rigid")).lower()
+    modes = ("affine", "similitude", "rigid")  # Krita's warp type numbers
+    if kind not in modes:
+        raise OpError("mode must be one of: " + ", ".join(modes))
+    moves = _req(params, "moves")
+    if (
+        not isinstance(moves, (list, tuple))
+        or not 1 <= len(moves) <= 200
+        or any(not isinstance(m, (list, tuple)) or len(m) != 4 for m in moves)
+    ):
+        raise OpError("moves must be 1-200 entries of [from_x, from_y, to_x, to_y]")
+    moves = [[_number(v, "moves") for v in m] for m in moves]
+    source = [(m[0], m[1]) for m in moves]
+    target = [(m[2], m[3]) for m in moves]
+    rect = node.bounds()
+    if rect.isEmpty():
+        raise OpError("Layer {0!r} is empty.".format(node.name()))
+    if _as_bool(_arg(params, "pin_corners", True), "pin_corners"):
+        left, top = rect.x(), rect.y()
+        right, bottom = left + rect.width(), top + rect.height()
+        for corner in ((left, top), (right, top), (right, bottom), (left, bottom)):
+            if all(math.hypot(corner[0] - x, corner[1] - y) > 1 for x, y in source):
+                source.append(corner)
+                target.append(corner)
+    if len(source) < 3:
+        raise OpError(
+            "A warp needs at least three points; add moves or set pin_corners=true."
+        )
+
+    xml = (
+        "<!DOCTYPE transform_params><transform_params>"
+        '<main id="tooltransformparams"/><data mode="1"><warp_transform>'
+        '<defaultPoints type="value" value="0"/>{0}{1}'
+        '<warpType type="value" value="{2}"/><alpha type="value" value="1"/>'
+        "</warp_transform></data></transform_params>"
+    ).format(
+        _xml_points("originalPoints", source),
+        _xml_points("transformedPoints", target),
+        modes.index(kind),
+    )
+    mask = doc.createTransformMask(str(_arg(params, "name", "warp")))
+    node.addChildNode(mask, None)
+    if not mask.fromXML(xml):
+        mask.remove()
+        raise OpError("Krita rejected the warp.")
+    _settle(doc)
+    result = _describe(doc, mask)
+    result["note"] = (
+        "Non-destructive transform mask; delete it with delete_layer to undo the warp."
+    )
+    return result
 
 
 # --------------------------------------------------------------------------
 # selections
 # --------------------------------------------------------------------------
+
 
 def _colour_mask(params, doc):
     """(rect, mask bytes) of the pixels within `tolerance` of a colour."""
@@ -440,7 +636,10 @@ def _colour_mask(params, doc):
     if params.get("layer") is not None:
         node = resolve_node(doc, params["layer"])
         imaging.require_pixel_ops(node)
-        raw = bytes(node.pixelData(0, 0, doc.width(), doc.height()))
+        read = (
+            node.pixelData if node.type() == "paintlayer" else node.projectionPixelData
+        )
+        raw = bytes(read(0, 0, doc.width(), doc.height()))
     else:
         _settle(doc)
         raw = bytes(doc.pixelData(0, 0, doc.width(), doc.height()))
@@ -453,7 +652,7 @@ def _colour_mask(params, doc):
         if not canvas.contains(x, y):
             raise OpError("`at` lies outside the canvas")
         offset = (y * doc.width() + x) * 4
-        target = tuple(raw[offset:offset + 3])
+        target = tuple(raw[offset : offset + 3])
     else:
         raise OpError("shape=color needs `color` or `at` [x, y]")
     tolerance = _as_int(_arg(params, "tolerance", 16), "tolerance")
@@ -469,8 +668,7 @@ def _colour_mask(params, doc):
         bits = plane if bits is None else bits & plane
     opaque = bytes([0]) + bytes([1]) * 255
     bits &= int.from_bytes(raw[3::4].translate(opaque), "little")
-    mask = bits.to_bytes(size, "little").translate(
-        bytes([0, 255]) + bytes(254))
+    mask = bits.to_bytes(size, "little").translate(bytes([0, 255]) + bytes(254))
     return canvas, mask
 
 
@@ -478,16 +676,22 @@ def _shape_mask(params, doc, shape):
     """(rect, mask bytes) of an antialiased ellipse or polygon."""
     path = QPainterPath()
     if shape == "ellipse":
-        path.addEllipse(
-            _as_float(_req(params, "x"), "x"), _as_float(_req(params, "y"), "y"),
-            _as_float(_req(params, "width"), "width"),
-            _as_float(_req(params, "height"), "height"))
+        x, y, w, h = [
+            _number(_req(params, k), k) for k in ("x", "y", "width", "height")
+        ]
+        if w <= 0 or h <= 0:
+            raise OpError("width and height must be positive")
+        path.addEllipse(x, y, w, h)
     else:
-        path.addPolygon(QPolygonF(
-            [QPointF(x, y) for x, y in _points(params, "points", 3)]))
+        path.addPolygon(
+            QPolygonF([QPointF(x, y) for x, y in _points(params, "points", 3)])
+        )
         path.closeSubpath()
-    rect = path.boundingRect().toAlignedRect().intersected(
-        QRect(0, 0, doc.width(), doc.height()))
+    rect = (
+        path.boundingRect()
+        .toAlignedRect()
+        .intersected(QRect(0, 0, doc.width(), doc.height()))
+    )
     if rect.isEmpty():
         raise OpError("That shape lies outside the canvas.")
     image = QImage(rect.width(), rect.height(), QImage.Format_ARGB32_Premultiplied)
@@ -518,13 +722,16 @@ def op_select_shape(params):
     else:
         raise OpError("shape must be ellipse, polygon or color")
     if not any(mask):
-        raise OpError("Nothing matched, so the selection was left unchanged.",
-                      kind="not_found")
+        raise OpError(
+            "Nothing matched, so the selection was left unchanged.", kind="not_found"
+        )
 
     new = Selection()
     new.setPixelData(mask, rect.x(), rect.y(), rect.width(), rect.height())
     feather = _as_int(_arg(params, "feather", 0), "feather")
-    if feather > 0:
+    if not 0 <= feather <= 500:
+        raise OpError("feather must be 0-500 pixels")
+    if feather:
         new.feather(feather)
     if _as_bool(_arg(params, "invert", False), "invert"):
         full = Selection()
@@ -542,9 +749,16 @@ def op_select_shape(params):
     doc.setSelection(result)
     _settle(doc)
     current = doc.selection()
-    return {"selection": None if current is None else {
-        "x": current.x(), "y": current.y(),
-        "width": current.width(), "height": current.height()}}
+    return {
+        "selection": None
+        if current is None
+        else {
+            "x": current.x(),
+            "y": current.y(),
+            "width": current.width(),
+            "height": current.height(),
+        }
+    }
 
 
 # --------------------------------------------------------------------------
@@ -552,8 +766,16 @@ def op_select_shape(params):
 # --------------------------------------------------------------------------
 
 # Only filters proven to survive save + reopen on Krita 5.3 (test_art.py).
-ADJUSTMENTS = ("invert", "hsvadjustment", "levels", "colorbalance", "desaturate",
-               "gaussian blur", "posterize", "threshold")
+ADJUSTMENTS = (
+    "invert",
+    "hsvadjustment",
+    "levels",
+    "colorbalance",
+    "desaturate",
+    "gaussian blur",
+    "posterize",
+    "threshold",
+)
 
 
 def _configured(flt, name, settings):
@@ -564,9 +786,11 @@ def _configured(flt, name, settings):
     known = dict(config.properties())
     for key, value in settings.items():
         if key not in known:
-            raise OpError("Filter {0!r} has no parameter {1!r}. Its parameters "
-                          "are: {2}".format(
-                              name, key, ", ".join(sorted(known)) or "(none)"))
+            raise OpError(
+                "Filter {0!r} has no parameter {1!r}. Its parameters are: {2}".format(
+                    name, key, ", ".join(sorted(known)) or "(none)"
+                )
+            )
         config.setProperty(key, value)
     flt.setConfiguration(config)
     return dict(flt.configuration().properties())
@@ -598,12 +822,15 @@ def op_add_adjustment(params):
         parent = resolve_node(doc, params.get("layer"))
         if parent.type().endswith("mask"):
             raise OpError("A filter mask goes on a layer, not on another mask.")
+        _unlocked(parent)
         node = doc.createFilterMask(label, flt, selection)
         above = None
     else:
         node = doc.createFilterLayer(label, flt, selection)
         if params.get("layer") is not None:
             above = resolve_node(doc, params["layer"])
+            if above.type().endswith("mask"):
+                raise OpError("A filter layer sits above a layer, not a mask.")
             parent = _parent_of(doc, above)
         else:
             parent, above = doc.rootNode(), None
@@ -622,8 +849,12 @@ def op_set_adjustment(params):
     doc = resolve_document(params.get("document"))
     node = resolve_node(doc, params.get("layer"))
     if node.type() not in ("filterlayer", "filtermask"):
-        raise OpError("Layer {0!r} is a {1}, not a filter layer or filter mask."
-                      .format(node.name(), node.type()))
+        raise OpError(
+            "Layer {0!r} is a {1}, not a filter layer or filter mask.".format(
+                node.name(), node.type()
+            )
+        )
+    _unlocked(node)
     flt = node.filter()
     name = flt.name()
     settings = _configured(flt, name, _req(params, "settings"))
@@ -636,30 +867,44 @@ def op_set_adjustment(params):
 # layer styles
 # --------------------------------------------------------------------------
 
+
 def _xml_bool(key, value):
     return '<node type="Boolean" key="{0}" value="{1}"/>'.format(key, int(value))
 
 
 def _xml_unit(key, unit, value):
     return '<node type="UnitFloat" key="{0}" unit="{1}" value="{2}"/>'.format(
-        key, unit, value)
+        key, unit, value
+    )
 
 
 def _xml_enum(key, type_id, value):
     return '<node type="Enum" key="{0}" typeId="{1}" value="{2}"/>'.format(
-        key, type_id, value)
+        key, type_id, value
+    )
 
 
 def _xml_effect(key, body, color):
     channels = "".join(
         '<node type="Double" key="{0}" value="{1}"/>'.format(k, v)
-        for k, v in (("Rd  ", color.red()), ("Grn ", color.green()),
-                     ("Bl  ", color.blue())))
-    return ('<node type="Descriptor" key="{0}" classId="{0}" name="">{1}{2}'
-            '<node type="Descriptor" key="Clr " classId="RGBC" name="">{3}</node>'
-            '</node>').format(
-                key, _xml_bool("enab", True) + _xml_bool("present", True)
-                + _xml_bool("showInDialog", True), body, channels)
+        for k, v in (
+            ("Rd  ", color.red()),
+            ("Grn ", color.green()),
+            ("Bl  ", color.blue()),
+        )
+    )
+    return (
+        '<node type="Descriptor" key="{0}" classId="{0}" name="">{1}{2}'
+        '<node type="Descriptor" key="Clr " classId="RGBC" name="">{3}</node>'
+        "</node>"
+    ).format(
+        key,
+        _xml_bool("enab", True)
+        + _xml_bool("present", True)
+        + _xml_bool("showInDialog", True),
+        body,
+        channels,
+    )
 
 
 def _style_options(params, key, defaults):
@@ -670,15 +915,18 @@ def _style_options(params, key, defaults):
         raise OpError("{0} must be an object".format(key))
     unknown = set(options) - set(defaults)
     if unknown:
-        raise OpError("{0} has no option {1}; options: {2}".format(
-            key, ", ".join(sorted(unknown)), ", ".join(defaults)))
+        raise OpError(
+            "{0} has no option {1}; options: {2}".format(
+                key, ", ".join(sorted(unknown)), ", ".join(defaults)
+            )
+        )
     merged = dict(defaults)
     merged.update((k, v) for k, v in options.items() if v is not None)
     for name, value in merged.items():
         if name == "color":
             merged[name] = parse_color(value)
         elif name != "position":
-            merged[name] = _as_float(value, "{0}.{1}".format(key, name))
+            merged[name] = _number(value, "{0}.{1}".format(key, name))
     return merged
 
 
@@ -688,56 +936,87 @@ def op_set_layer_style(params):
     node = resolve_node(doc, params.get("layer"))
     if not node.type().endswith("layer"):
         raise OpError("Layer styles apply to layers, not masks.")
-    shadow = _style_options(params, "drop_shadow", {
-        "color": "#000000", "opacity": 75, "angle": 120, "distance": 8,
-        "size": 8, "spread": 0})
-    outline = _style_options(params, "outline", {
-        "color": "#000000", "opacity": 100, "size": 3, "position": "outside"})
+    _unlocked(node)
+    shadow = _style_options(
+        params,
+        "drop_shadow",
+        {
+            "color": "#000000",
+            "opacity": 75,
+            "angle": 120,
+            "distance": 8,
+            "size": 8,
+            "spread": 0,
+        },
+    )
+    outline = _style_options(
+        params,
+        "outline",
+        {"color": "#000000", "opacity": 100, "size": 3, "position": "outside"},
+    )
     clear = _as_bool(_arg(params, "clear", False), "clear")
     if not clear and shadow is None and outline is None:
         raise OpError("Pass drop_shadow and/or outline, or clear=true.")
 
     effects = ""
     if shadow is not None:
-        effects += _xml_effect("DrSh", "".join((
-            _xml_enum("Md  ", "BlnM", "Mltp"),
-            _xml_unit("Opct", "#Prc", shadow["opacity"]),
-            _xml_bool("uglg", False),
-            _xml_unit("lagl", "#Ang", shadow["angle"]),
-            _xml_unit("Dstn", "#Pxl", shadow["distance"]),
-            _xml_unit("Ckmt", "#Pxl", shadow["spread"]),
-            _xml_unit("blur", "#Pxl", shadow["size"]),
-            _xml_unit("Nose", "#Prc", 0),
-            _xml_bool("AntA", False),
-            _xml_bool("layerConceals", True),
-        )), shadow["color"])
+        effects += _xml_effect(
+            "DrSh",
+            "".join(
+                (
+                    _xml_enum("Md  ", "BlnM", "Mltp"),
+                    _xml_unit("Opct", "#Prc", shadow["opacity"]),
+                    _xml_bool("uglg", False),
+                    _xml_unit("lagl", "#Ang", shadow["angle"]),
+                    _xml_unit("Dstn", "#Pxl", shadow["distance"]),
+                    _xml_unit("Ckmt", "#Pxl", shadow["spread"]),
+                    _xml_unit("blur", "#Pxl", shadow["size"]),
+                    _xml_unit("Nose", "#Prc", 0),
+                    _xml_bool("AntA", False),
+                    _xml_bool("layerConceals", True),
+                )
+            ),
+            shadow["color"],
+        )
     if outline is not None:
-        position = {"outside": "OutF", "inside": "InsF",
-                    "center": "CtrF"}.get(str(outline["position"]).lower())
+        position = {"outside": "OutF", "inside": "InsF", "center": "CtrF"}.get(
+            str(outline["position"]).lower()
+        )
         if position is None:
             raise OpError("outline.position must be outside, inside or center")
-        effects += _xml_effect("FrFX", "".join((
-            _xml_enum("Styl", "FStl", position),
-            _xml_enum("PntT", "FrFl", "SClr"),
-            _xml_enum("Md  ", "BlnM", "Nrml"),
-            _xml_unit("Opct", "#Prc", outline["opacity"]),
-            _xml_unit("Sz  ", "#Pxl", outline["size"]),
-        )), outline["color"])
-    asl = ('<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE asl><asl>'
-           '<node type="Descriptor" classId="null" name="">{0}{1}{2}</node>'
-           '</asl>').format(_xml_unit("Scl ", "#Prc", 100),
-                            _xml_bool("masterFXSwitch", True), effects)
+        effects += _xml_effect(
+            "FrFX",
+            "".join(
+                (
+                    _xml_enum("Styl", "FStl", position),
+                    _xml_enum("PntT", "FrFl", "SClr"),
+                    _xml_enum("Md  ", "BlnM", "Nrml"),
+                    _xml_unit("Opct", "#Prc", outline["opacity"]),
+                    _xml_unit("Sz  ", "#Pxl", outline["size"]),
+                )
+            ),
+            outline["color"],
+        )
+    asl = (
+        '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE asl><asl>'
+        '<node type="Descriptor" classId="null" name="">{0}{1}{2}</node>'
+        "</asl>"
+    ).format(_xml_unit("Scl ", "#Prc", 100), _xml_bool("masterFXSwitch", True), effects)
     if not node.setLayerStyleFromAsl(asl):
         raise OpError("Krita rejected the layer style.")
     _settle(doc)
     applied = node.layerStyleToAsl() or ""
-    return {"layer": node.name(), "drop_shadow": "DrSh" in applied,
-            "outline": "FrFX" in applied}
+    return {
+        "layer": node.name(),
+        "drop_shadow": "DrSh" in applied,
+        "outline": "FrFX" in applied,
+    }
 
 
 # --------------------------------------------------------------------------
 # CMYK export
 # --------------------------------------------------------------------------
+
 
 @op("export_cmyk", timeout=300.0, mutates=False)
 def op_export_cmyk(params):
@@ -746,14 +1025,28 @@ def op_export_cmyk(params):
     krita = _krita()
     doc = resolve_document(params.get("document"))
     target = _abspath(_req(params, "path"))
-    if os.path.splitext(target)[1].lower() not in (".tif", ".tiff", ".jpg",
-                                                   ".jpeg", ".psd"):
+    if os.path.splitext(target)[1].lower() not in (
+        ".tif",
+        ".tiff",
+        ".jpg",
+        ".jpeg",
+        ".psd",
+    ):
         raise OpError("CMYK export writes .tif, .jpg or .psd files.")
     profiles = list(krita.profiles("CMYKA", "U8"))
     profile = str(_arg(params, "profile", "Chemical proof"))
     if profile not in profiles:
-        raise OpError("Unknown CMYK profile {0!r}. Installed: {1}".format(
-            profile, ", ".join(profiles)))
+        raise OpError(
+            "Unknown CMYK profile {0!r}. Installed: {1}".format(
+                profile, ", ".join(profiles)
+            )
+        )
+    own = doc.fileName()
+    if own and os.path.normcase(os.path.abspath(own)) == os.path.normcase(target):
+        raise OpError(
+            "That is the open document's own file; export the CMYK "
+            "copy to a different path."
+        )
     _guard_overwrite(target, params)
     _ensure_parent_dir(target)
 
@@ -777,5 +1070,9 @@ def op_export_cmyk(params):
         copy.close()
     if not ok or not os.path.isfile(target):
         raise OpError("Export to {0} failed.".format(target))
-    return {"exported": True, "path": target, "profile": profile,
-            "bytes": os.path.getsize(target)}
+    return {
+        "exported": True,
+        "path": target,
+        "profile": profile,
+        "bytes": os.path.getsize(target),
+    }
