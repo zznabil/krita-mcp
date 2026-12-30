@@ -52,6 +52,43 @@ def trace_file_path():
     return os.path.join(state_dir(), "krita_mcp_trace.log")
 
 
+def restrict_to_owner(path):
+    """Let only the file's owner (and SYSTEM, on Windows) open ``path``.
+
+    ``os.chmod`` cannot do this on Windows, where the file would keep whatever
+    its folder grants to other accounts and sandbox users.
+    """
+    if sys.platform != "win32":
+        os.chmod(path, 0o600)
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    convert = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+    ]
+    apply = advapi32.SetFileSecurityW
+    apply.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+
+    descriptor = ctypes.c_void_p()
+    # Protected DACL: full access for Owner Rights and SYSTEM, nothing inherited.
+    if not convert("D:P(A;;FA;;;OW)(A;;FA;;;SY)", 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        # DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        if not apply(path, 0x80000004, descriptor):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
 class Trace(object):
     """Append-only op log, flushed per line.
 
@@ -105,6 +142,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -112,6 +151,9 @@ class _Handler(BaseHTTPRequestHandler):
             pass
 
     def _fail(self, status, kind, message, detail=None):
+        # A rejected request may leave bytes unread; never parse them as the
+        # next request on this connection.
+        self.close_connection = True
         error = {"type": kind, "message": message}
         if detail:
             error["detail"] = detail
@@ -122,7 +164,18 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _authorized(self):
         supplied = self.headers.get("X-Krita-MCP-Token", "")
-        return secrets.compare_digest(supplied, self.server.bridge.token)
+        return secrets.compare_digest(
+            supplied.encode("utf-8", "replace"),
+            self.server.bridge.token.encode("utf-8"),
+        )
+
+    def _unauthorized(self):
+        return self._fail(
+            401,
+            "unauthorized",
+            "Missing or wrong X-Krita-MCP-Token header. The token lives in "
+            + info_file_path(),
+        )
 
     # -- routes -----------------------------------------------------------
     def do_GET(self):
@@ -130,6 +183,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._fail(403, "forbidden", "Only loopback clients are served.")
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if path in ("/", "/health"):
+            if not self._authorized():
+                return self._unauthorized()
             bridge = self.server.bridge
             return self._send(200, {
                 "ok": True,
@@ -144,30 +199,29 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._is_local():
             return self._fail(403, "forbidden", "Only loopback clients are served.")
-        path = self.path.split("?", 1)[0].rstrip("/") or "/"
-        if path != "/rpc":
-            return self._fail(404, "not_found", "No route {0}".format(path))
-        if not self._authorized():
-            return self._fail(
-                401, "unauthorized",
-                "Missing or wrong X-Krita-MCP-Token header. The token lives in "
-                + info_file_path())
-
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             return self._fail(400, "bad_request", "Content-Length is not a number.")
-        if length <= 0:
-            return self._fail(400, "bad_request", "Empty request body.")
         if length > MAX_BODY:
             return self._fail(413, "too_large", "Request body exceeds {0} bytes."
                               .format(MAX_BODY))
 
+        # Read before rejecting: closing with unread data resets the socket on
+        # Windows and the client would never see why.
         try:
-            raw = self.rfile.read(length)
+            raw = self.rfile.read(length) if length > 0 else b""
         except Exception as exc:
             return self._fail(400, "bad_request", "Could not read the body: {0}"
                               .format(exc))
+
+        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        if path != "/rpc":
+            return self._fail(404, "not_found", "No route {0}".format(path))
+        if not self._authorized():
+            return self._unauthorized()
+        if not raw:
+            return self._fail(400, "bad_request", "Empty request body.")
 
         try:
             message = json.loads(raw.decode("utf-8"))
@@ -249,7 +303,11 @@ class Bridge(object):
             target=self._server.serve_forever, kwargs={"poll_interval": 0.2},
             name="krita-mcp-http", daemon=True)
         self._thread.start()
-        self._write_info_file()
+        try:
+            self._write_info_file()
+        except Exception:
+            self.stop()  # no protected token file, no bridge
+            raise
         self.log("listening on http://127.0.0.1:{0}".format(self.port))
         return self.port
 
@@ -334,13 +392,19 @@ class Bridge(object):
         if directory and not os.path.isdir(directory):
             os.makedirs(directory, exist_ok=True)
         tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2)
-        os.replace(tmp, path)
-        try:  # best effort: keep the token off other accounts on this box
-            os.chmod(path, 0o600)
-        except OSError:
+        with open(tmp, "w", encoding="utf-8"):
             pass
+        try:
+            restrict_to_owner(tmp)  # before the token goes in
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
     def _remove_info_file(self):
         """Delete the discovery file, but only if it still describes us.

@@ -241,7 +241,9 @@ def main():
         print("     preview {0}x{1}".format(payload["returned_size"]["width"],
                                             payload["returned_size"]["height"]))
 
-        client.call("export_document", {"document": DOC, "path": out})
+        client.call(
+            "export_document", {"document": DOC, "path": out, "overwrite": True}
+        )
         print("\nexported {0} ({1} bytes)".format(out, os.path.getsize(out)))
 
         preview = os.path.join(HERE, "poster_preview.png")

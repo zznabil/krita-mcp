@@ -19,6 +19,7 @@ import os
 import sys
 import time
 import traceback
+import xml.etree.ElementTree as ET
 from contextlib import redirect_stderr, redirect_stdout
 
 from .compat import (
@@ -44,7 +45,7 @@ from .compat import (
 from . import imaging
 from .imaging import ImagingError, parse_color
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 
 OPS = {}
 
@@ -138,6 +139,20 @@ def _abspath(path, key="path"):
     if not isinstance(path, str) or not path.strip():
         raise OpError("{0} must be a non-empty file path".format(key))
     return os.path.abspath(os.path.expanduser(path.strip()))
+
+
+def _guard_overwrite(target, params, own=None):
+    """Refuse to replace a file that already exists unless asked to."""
+    if not os.path.exists(target):
+        return
+    if _as_bool(_arg(params, "overwrite", False), "overwrite"):
+        return
+    if own and os.path.normcase(os.path.abspath(own)) == os.path.normcase(target):
+        return
+    raise OpError(
+        "{0} already exists. Pass overwrite=true to replace it.".format(target),
+        kind="exists",
+    )
 
 
 def _ensure_parent_dir(path):
@@ -666,6 +681,7 @@ def op_save_document(params):
     try:
         if path:
             target = _abspath(path)
+            _guard_overwrite(target, params, own=doc.fileName())
             created = _ensure_parent_dir(target)
             ok = doc.saveAs(target)
         else:
@@ -695,6 +711,7 @@ def op_export_document(params):
 
     doc = resolve_document(params.get("document"))
     target = _abspath(_req(params, "path"))
+    _guard_overwrite(target, params)
     created = _ensure_parent_dir(target)
 
     info = InfoObject()
@@ -1138,6 +1155,309 @@ def op_merge_layer_down(params):
 
 
 # --------------------------------------------------------------------------
+# vector shapes
+# --------------------------------------------------------------------------
+
+_SHAPE_TYPES = {
+    "KoSvgTextShapeID": "text",
+    "KoPathShape": "path",
+    "groupshape": "group",
+}
+_SVG_NAMESPACES = {
+    "": "http://www.w3.org/2000/svg",
+    "xlink": "http://www.w3.org/1999/xlink",
+    "krita": "http://krita.org/namespaces/svg/krita",
+    "sodipodi": "http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd",
+}
+for _prefix, _uri in _SVG_NAMESPACES.items():
+    ET.register_namespace(_prefix, _uri)
+
+
+def _wrap_svg(doc, body):
+    """Put Shape.toSvg() output (in points) back into a whole SVG document."""
+    width = doc.width() * 72.0 / doc.xRes()
+    height = doc.height() * 72.0 / doc.yRes()
+    namespaces = " ".join(
+        'xmlns{0}="{1}"'.format(":" + p if p else "", u)
+        for p, u in _SVG_NAMESPACES.items()
+    )
+    return (
+        '<svg {0} width="{1:.6f}pt" height="{2:.6f}pt" '
+        'viewBox="0 0 {1:.6f} {2:.6f}">{3}</svg>'.format(
+            namespaces, width, height, body
+        )
+    )
+
+
+def _text_elements(root):
+    return [e for e in root.iter() if e.tag.rsplit("}", 1)[-1] == "text"]
+
+
+def _restore_text_transforms(shape, element, parent):
+    """Shape.toSvg() leaves the transform off <text>: put each one back."""
+    absolute = shape.absoluteTransformation()
+    tag = element.tag.rsplit("}", 1)[-1]
+    if tag == "g":
+        drawn = [
+            e
+            for e in element
+            if e.tag.rsplit("}", 1)[-1] not in ("defs", "title", "desc")
+        ]
+        for child, sub in zip(_shapes(shape), drawn):
+            _restore_text_transforms(child, sub, absolute)
+    elif tag == "text":
+        m = absolute * parent.inverted()[0]
+        element.set(
+            "transform",
+            "matrix({0:.9g} {1:.9g} {2:.9g} {3:.9g} {4:.9g} {5:.9g})".format(
+                m.m11(), m.m12(), m.m21(), m.m22(), m.dx(), m.dy()
+            ),
+        )
+
+
+def _shapes(node):
+    """Bottom first, which is also the order of the `index` we report."""
+    members = node.shapes() if hasattr(node, "shapes") else node.children()
+    return sorted(members, key=lambda shape: shape.zIndex())
+
+
+def _vector_layer(doc, ref):
+    node = resolve_node(doc, ref)
+    if node.type() != "vectorlayer":
+        raise OpError(
+            "Layer {0!r} is a {1}, not a vector layer.".format(node.name(), node.type())
+        )
+    return node
+
+
+def _shape_entry(doc, index, shape):
+    box = shape.boundingBox()
+    kx, ky = doc.xRes() / 72.0, doc.yRes() / 72.0
+    entry = {
+        "index": index,
+        "name": shape.name(),
+        "type": _SHAPE_TYPES.get(shape.type(), shape.type()),
+        "bounds": {
+            "x": round(box.x() * kx, 1),
+            "y": round(box.y() * ky, 1),
+            "width": round(box.width() * kx, 1),
+            "height": round(box.height() * ky, 1),
+        },
+    }
+    svg = shape.toSvg()
+    if "<text" in svg:
+        root = ET.fromstring(_wrap_svg(doc, svg))
+        entry["text"] = " | ".join("".join(e.itertext()) for e in _text_elements(root))
+    return entry
+
+
+def _shape_list(doc, node):
+    return [_shape_entry(doc, i, s) for i, s in enumerate(_shapes(node))]
+
+
+def _find_shape(shapes, ref):
+    if isinstance(ref, str):
+        hits = [s for s in shapes if s.name() == ref]
+        if len(hits) == 1:
+            return hits[0]
+        if hits:
+            raise OpError(
+                "{0} shapes are named {1!r}; use the index.".format(len(hits), ref),
+                kind="ambiguous",
+            )
+        if ref.isdigit():
+            ref = int(ref)
+    if isinstance(ref, int) and not isinstance(ref, bool) and 0 <= ref < len(shapes):
+        return shapes[ref]
+    raise OpError(
+        "No shape {0!r}; this layer has {1}. See list_shapes.".format(ref, len(shapes)),
+        kind="not_found",
+    )
+
+
+@op("list_shapes", timeout=30.0)
+def op_list_shapes(params):
+    doc = resolve_document(params.get("document"))
+    node = _vector_layer(doc, params.get("layer"))
+    return {"layer": node.name(), "shapes": _shape_list(doc, node)}
+
+
+@op("add_svg", timeout=120.0, mutates=True)
+def op_add_svg(params):
+    doc = resolve_document(params.get("document"))
+    svg = str(_req(params, "svg"))
+    ref = params.get("layer")
+
+    node = None
+    if ref:
+        try:
+            node = resolve_node(doc, ref)
+        except OpError as exc:
+            # A plain unknown name means "make that layer"; a path does not.
+            if (
+                exc.kind != "not_found"
+                or "/" in ref
+                or ref[:1] == "#"
+                or ref.startswith("uuid:")
+            ):
+                raise
+    else:
+        active = doc.activeNode()
+        if active is not None and active.type() == "vectorlayer":
+            node = active
+    if node is None:
+        node = doc.createVectorLayer(str(ref or "Vector"))
+        doc.rootNode().addChildNode(node, None)
+    elif node.type() != "vectorlayer":
+        raise OpError(
+            "Layer {0!r} is a {1}, not a vector layer.".format(node.name(), node.type())
+        )
+
+    top = max([s.zIndex() for s in node.shapes()], default=-1)
+    added = node.addShapesFromSvg(svg)
+    if not added:
+        raise OpError("Krita parsed no shapes from that SVG.")
+    for offset, shape in enumerate(sorted(added, key=lambda s: s.zIndex()), start=1):
+        shape.setZIndex(top + offset)
+        shape.update()
+    doc.setActiveNode(node)
+    doc.setModified(True)
+    _refresh(doc)
+    return {"layer": node.name(), "added": len(added), "shapes": _shape_list(doc, node)}
+
+
+@op("edit_text", timeout=120.0, mutates=True)
+def op_edit_text(params):
+    doc = resolve_document(params.get("document"))
+    node = _vector_layer(doc, params.get("layer"))
+    find = str(_req(params, "find"))
+    replace = str(_req(params, "replace"))
+    if not find:
+        raise OpError("find must not be empty")
+    shapes = _shapes(node)
+    ref = params.get("shape")
+    target = None if ref is None else _find_shape(shapes, ref)
+
+    # Work out every replacement first so a failure changes nothing.
+    edits = []
+    for position, shape in enumerate(shapes):
+        if ref is not None and shape is not target:
+            continue
+        svg = shape.toSvg()
+        if "<text" not in svg:
+            continue
+        root = ET.fromstring(_wrap_svg(doc, svg))
+        hits = 0
+        for text in _text_elements(root):
+            for element in text.iter():
+                for attribute in ("text", "tail"):
+                    value = getattr(element, attribute)
+                    # text.tail lies outside the <text> element
+                    if (element is text and attribute == "tail") or not value:
+                        continue
+                    if find in value:
+                        hits += value.count(find)
+                        setattr(element, attribute, value.replace(find, replace))
+        if not hits:
+            continue
+        if "url(#" in svg:
+            raise OpError(
+                "Shape {0!r} is painted with a gradient or pattern, "
+                "which editing in place would lose. Remove it and "
+                "add it again with add_svg.".format(shape.name())
+            )
+        element = next(e for e in root if not e.tag.endswith("defs"))
+        _restore_text_transforms(shape, element, QTransform())
+        edits.append((position, ET.tostring(root, encoding="unicode"), hits))
+
+    if not edits:
+        raise OpError(
+            "No single text run contains {0!r}. See list_shapes for the text "
+            "on this layer.".format(find),
+            kind="not_found",
+        )
+
+    for position, svg, _hits in edits:
+        shape = shapes[position]
+        name = shape.name()
+        added = node.addShapesFromSvg(svg)
+        if not added:
+            raise OpError(
+                "Krita could not rebuild shape {0!r}; it was left unchanged.".format(
+                    name
+                )
+            )
+        shape.remove()
+        if name:
+            added[0].setName(name)
+        shapes[position] = added[0]
+    # Adding a shape renumbers its neighbours, so restate the whole order.
+    for z_index, shape in enumerate(shapes):
+        shape.setZIndex(z_index)
+        shape.update()
+    doc.setModified(True)
+    _refresh(doc)
+    return {
+        "layer": node.name(),
+        "replaced": sum(e[2] for e in edits),
+        "shapes": _shape_list(doc, node),
+    }
+
+
+@op("remove_shapes", timeout=60.0, mutates=True)
+def op_remove_shapes(params):
+    doc = resolve_document(params.get("document"))
+    node = _vector_layer(doc, params.get("layer"))
+    refs = _req(params, "shapes")
+    if not isinstance(refs, list) or not refs:
+        raise OpError("shapes must be a non-empty list of names or indexes")
+    shapes = _shapes(node)
+    doomed = {}
+    for ref in refs:
+        shape = _find_shape(shapes, ref)
+        doomed[shapes.index(shape)] = shape
+    for shape in doomed.values():
+        shape.remove()
+    doc.setModified(True)
+    _refresh(doc)
+    return {
+        "layer": node.name(),
+        "removed": len(doomed),
+        "shapes": _shape_list(doc, node),
+    }
+
+
+@op("render", timeout=180.0)
+def op_render(params):
+    """Convert a file without showing it: open, write each output, close."""
+    from krita import InfoObject
+
+    source = _abspath(_req(params, "input"), "input")
+    outputs = [_abspath(p, "outputs") for p in _req(params, "outputs")]
+    doc = _krita().openDocument(source)
+    if doc is None:
+        raise OpError("Krita could not open {0}.".format(source))
+    try:
+        doc.setBatchmode(True)
+        _refresh(doc)
+        size = {"width": doc.width(), "height": doc.height()}
+        for target in outputs:
+            _ensure_parent_dir(target)
+            if target.lower().endswith(".kra"):
+                ok = doc.saveAs(target)
+            else:
+                ok = doc.exportImage(target, InfoObject())
+            doc.waitForDone()
+            if not ok or not os.path.isfile(target):
+                raise OpError("Krita could not write {0}.".format(target))
+    finally:
+        doc.setModified(False)
+        doc.close()
+        _settle_after_close()
+    return {"rendered": outputs, "size": size}
+
+
+# --------------------------------------------------------------------------
 # reading pixels
 # --------------------------------------------------------------------------
 
@@ -1215,7 +1535,12 @@ def op_get_pixel(params):
     else:
         node = resolve_node(doc, layer_ref)
         source = node.name()
-        image = imaging.read_node_image(node, rect)
+        if node.type() == "paintlayer":
+            image = imaging.read_node_image(node, rect)
+        else:  # vector and group layers hold no pixels of their own
+            imaging.require_pixel_ops(node)
+            data = bytes(node.projectionPixelData(rect.x(), rect.y(), 1, 1))
+            image = QImage(data, 1, 1, 4, QImage.Format_ARGB32).copy()
     color = QColor(image.pixel(0, 0))
     alpha = QColor.fromRgba(image.pixel(0, 0)).alpha()
     return {

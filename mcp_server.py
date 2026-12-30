@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """MCP stdio server that drives Krita through the in-app HTTP bridge.
 
-Standard library only: nothing to install, nothing to fail at startup.
+Standard library only: nothing to install, nothing to fail at startup. The one
+sibling module it needs is svgprep.py.
 
 Transport is newline-delimited JSON-RPC 2.0 on stdin/stdout, so stdout is
 reserved exclusively for protocol messages -- all logging goes to stderr.
@@ -14,13 +15,17 @@ import base64
 import http.client
 import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
 
+import svgprep
+
 SERVER_NAME = "krita"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 PREFERRED_PROTOCOL = "2025-06-18"
@@ -75,12 +80,16 @@ def info_file_path():
 
 NOT_RUNNING_HELP = (
     "Could not reach the Krita MCP bridge.\n"
-    "  1. Is Krita running?\n"
+    "  1. Is Krita running? Call start_krita.\n"
     "  2. Is the bridge plugin enabled? Settings > Configure Krita > Python "
     "Plugin Manager > 'MCP Bridge', then restart Krita.\n"
     "  3. Check Tools > Scripts > 'MCP Bridge Status...' inside Krita.\n"
     "Connection details are read from: {path}"
 )
+
+
+class _NotDelivered(OSError):
+    """The connection failed, so Krita never saw the request."""
 
 
 class BridgeClient:
@@ -124,13 +133,16 @@ class BridgeClient:
         conn = http.client.HTTPConnection(info["host"], info["port"],
                                           timeout=timeout)
         try:
-            headers = {"Connection": "close"}
+            headers = {"Connection": "close", "X-Krita-MCP-Token": info["token"]}
             payload = None
             if body is not None:
                 payload = json.dumps(body).encode("utf-8")
                 headers["Content-Type"] = "application/json"
                 headers["Content-Length"] = str(len(payload))
-                headers["X-Krita-MCP-Token"] = info["token"]
+            try:
+                conn.connect()
+            except OSError as exc:
+                raise _NotDelivered(str(exc))
             conn.request(method, path, body=payload, headers=headers)
             response = conn.getresponse()
             raw = response.read()
@@ -155,16 +167,25 @@ class BridgeClient:
         body = {"op": op, "params": params or {}}
         last_exc = None
 
-        # Two passes: if the first fails at the socket or auth layer, Krita has
-        # probably restarted onto a new port/token, so re-read the info file.
+        # Two passes: if the first cannot connect or is not authorised, Krita
+        # has probably restarted onto a new port/token, so re-read the info
+        # file. A request that was sent is never sent again: it may have run.
         for attempt in (0, 1):
             with self._lock:
                 info = self._load_info(force=(attempt == 1))
             try:
                 status, parsed = self._request("POST", "/rpc", body, timeout, info)
-            except OSError as exc:  # covers refused, reset and timed out
+            except _NotDelivered as exc:
                 last_exc = exc
                 continue
+            except (OSError, http.client.HTTPException) as exc:
+                raise BridgeError(
+                    "interrupted",
+                    "The connection broke after {0!r} was sent ({1}). It may or "
+                    "may not have run: check the document before repeating it.".format(
+                        op, type(exc).__name__
+                    ),
+                )
 
             if status == 401 and attempt == 0:
                 with self._lock:
@@ -189,7 +210,7 @@ class BridgeClient:
         try:
             status, parsed = self._request("GET", "/health", None,
                                            HEALTH_TIMEOUT, info)
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise BridgeUnavailable(
                 "{0}\n\nUnderlying error: {1}: {2}".format(
                     NOT_RUNNING_HELP.format(path=info_file_path()),
@@ -292,7 +313,7 @@ DRAW_COMMAND = {
 
 
 def tool(name, description, properties, required=None, op=None, image=False,
-         transform=None):
+         transform=None, local=None):
     return {
         "name": name,
         "description": description,
@@ -305,7 +326,213 @@ def tool(name, description, properties, required=None, op=None, image=False,
         "_op": op or name,
         "_image": image,
         "_transform": transform,
+        "_local": local,
     }
+
+
+# ---------------------------------------------------------------------------
+# Krita the program
+# ---------------------------------------------------------------------------
+
+RENDER_FORMATS = (".png", ".jpg", ".jpeg", ".kra", ".tif", ".tiff", ".webp", ".psd")
+
+
+def find_krita():
+    """Path of the Krita GUI program; KRITA_EXE overrides the usual places."""
+    candidates = [os.environ.get("KRITA_EXE")]
+    if sys.platform == "win32":
+        candidates.append(
+            os.path.join(
+                os.environ.get("ProgramFiles", r"C:\Program Files"),
+                "Krita (x64)",
+                "bin",
+                "krita.exe",
+            )
+        )
+    elif sys.platform == "darwin":
+        candidates.append("/Applications/krita.app/Contents/MacOS/krita")
+    candidates.append(shutil.which("krita"))
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    raise BridgeError(
+        "not_found",
+        "Krita is not installed where expected; set "
+        "KRITA_EXE to the program's full path.",
+    )
+
+
+def krita_running():
+    if sys.platform == "win32":
+        found = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq krita.exe", "/NH"],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+        )
+        return b"krita.exe" in found.stdout.lower()
+    return (
+        subprocess.run(
+            ["pgrep", "-x", "krita"], capture_output=True, stdin=subprocess.DEVNULL
+        ).returncode
+        == 0
+    )
+
+
+def _clean_env():
+    # A PYTHONPATH meant for the agent's Python breaks Krita's embedded one.
+    return {
+        k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")
+    }
+
+
+def _bridge_up():
+    try:
+        BRIDGE.health()
+    except (BridgeUnavailable, BridgeError):
+        return False
+    return True
+
+
+def _start_krita(args):
+    if _bridge_up():
+        return {"started": False, "already_running": True}
+    started = not krita_running()
+    if started:
+        exe = find_krita()
+        if sys.platform == "win32":
+            # Through Explorer, Krita gets the desktop's environment and
+            # outlives the agent that asked for it.
+            subprocess.Popen(
+                ["explorer.exe", exe],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+            )
+        else:
+            subprocess.Popen(
+                [exe],
+                env=_clean_env(),
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    wait = args.get("timeout", 60)
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if _bridge_up():
+            return {"started": started, "already_running": not started}
+        time.sleep(1)
+    raise BridgeError(
+        "bridge_off",
+        "Krita is {0} but the bridge did not answer within {1:g}s. Enable 'MCP "
+        "Bridge' in Settings > Configure Krita > Python Plugin Manager, then "
+        "restart Krita.".format("starting" if started else "running", wait),
+    )
+
+
+def _cli_render(source, outputs):
+    exe = find_krita()
+    if sys.platform == "win32":  # krita.com is the console build of krita.exe
+        exe = os.path.splitext(exe)[0] + ".com"
+    for target in outputs:
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        before = os.stat(target).st_mtime_ns if os.path.exists(target) else None
+        try:
+            done = subprocess.run(
+                [exe, source, "--export", "--export-filename", target],
+                env=_clean_env(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=180,
+            )
+        except subprocess.TimeoutExpired:
+            raise BridgeError(
+                "timeout",
+                "Krita did not finish exporting {0} within 180s.".format(target),
+            )
+        if not os.path.exists(target) or os.stat(target).st_mtime_ns == before:
+            raise BridgeError(
+                "export_failed",
+                "Krita did not write {0} (exit code {1}).".format(
+                    target, done.returncode
+                ),
+                done.stderr.decode("utf-8", "replace")[-2000:],
+            )
+
+
+def _render(args):
+    source = os.path.abspath(os.path.expanduser(args["input"]))
+    outputs = [os.path.abspath(os.path.expanduser(p)) for p in args["outputs"]]
+    if not os.path.isfile(source):
+        raise BridgeError("not_found", "No file at {0}".format(source))
+    for target in outputs:
+        if os.path.splitext(target)[1].lower() not in RENDER_FORMATS:
+            raise BridgeError(
+                "invalid_request",
+                "Cannot render to {0}; use one of: {1}".format(
+                    target, ", ".join(RENDER_FORMATS)
+                ),
+            )
+        if os.path.normcase(target) == os.path.normcase(source):
+            raise BridgeError(
+                "invalid_request", "An output must not be the input file."
+            )
+        if os.path.exists(target) and not args.get("overwrite"):
+            raise BridgeError(
+                "exists",
+                "{0} already exists. Pass overwrite=true to replace it.".format(target),
+            )
+
+    prepared = None
+    try:
+        if source.lower().endswith(".svg"):
+            text, changed = svgprep.prepare(_read_text(source))
+            if changed:  # beside the original, so relative links still resolve
+                prepared = "{0}.prep{1}.svg".format(source[:-4], os.getpid())
+                with open(prepared, "w", encoding="utf-8") as handle:
+                    handle.write(text)
+        actual = prepared or source
+        if _bridge_up():
+            via = "open Krita"
+            BRIDGE.call("render", {"input": actual, "outputs": outputs})
+        elif krita_running():
+            raise BridgeError(
+                "bridge_off",
+                "Krita is open but its bridge does not answer, "
+                "and a command line export would hang. Enable the 'MCP Bridge' "
+                "plugin or close Krita.",
+            )
+        else:
+            via = "command line"
+            _cli_render(actual, outputs)
+    finally:
+        if prepared and os.path.exists(prepared):
+            os.remove(prepared)
+    return {
+        "via": via,
+        "rendered": [{"path": p, "bytes": os.path.getsize(p)} for p in outputs],
+    }
+
+
+def _read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8-sig") as handle:
+            return handle.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise BridgeError("not_found", "Could not read {0}: {1}".format(path, exc))
+
+
+def _add_svg(args):
+    path = args.pop("path", None)
+    if (path is None) == (args.get("svg") is None):
+        raise BridgeError("invalid_request", "Give exactly one of `svg` or `path`.")
+    text = args.get("svg")
+    if path is not None:
+        text = _read_text(os.path.abspath(os.path.expanduser(path)))
+    args["svg"] = svgprep.prepare(text)[0]
+    return "add_svg", args
 
 
 def _transform_image(args):
@@ -373,13 +600,17 @@ TOOLS = [
          "Save a document. Give `path` to save-as (the format follows the "
          "extension); omit it to save over the existing file.",
          {"document": DOCUMENT_PROP,
-          "path": {"type": "string"}}),
+          "path": {"type": "string"},
+          "overwrite": {"type": "boolean", "default": False,
+                        "description": "Replace another existing file."}}),
 
     tool("export_document",
          "Export a flattened copy to any format Krita can write (.png, .jpg, "
          ".webp, .tif, ...) without changing what the document is bound to.",
          {"document": DOCUMENT_PROP,
           "path": {"type": "string", "description": "Absolute output path."},
+          "overwrite": {"type": "boolean", "default": False,
+                        "description": "Replace an existing file."},
           "options": {"type": "object",
                       "description": "Exporter settings, e.g. {\"quality\": 90}."}},
          required=["path"]),
@@ -505,6 +736,58 @@ TOOLS = [
           "commands": {"type": "array", "items": DRAW_COMMAND,
                        "minItems": 1}},
          required=["commands"]),
+
+    tool("list_shapes",
+         "Every shape on a vector layer, bottom first: index, name, type, "
+         "bounds in canvas pixels and any text.",
+         {"document": DOCUMENT_PROP, "layer": LAYER_PROP}),
+
+    tool("add_svg",
+         "Add SVG shapes on top of a vector layer, keeping them editable. One "
+         "SVG px is one canvas pixel. `<use>`/`<symbol>` and inherited fonts "
+         "are handled. A `<g>` becomes one shape. An unknown layer name creates "
+         "that vector layer. Not undoable.",
+         {"document": DOCUMENT_PROP, "layer": LAYER_PROP,
+          "svg": {"type": "string",
+                  "description": "A whole <svg> document; give this or `path`."},
+          "path": {"type": "string", "description": "An .svg file to add."}},
+         transform=_add_svg),
+
+    tool("edit_text",
+         "Find and replace text on a vector layer, keeping position, style and "
+         "stacking. Changes every match unless `shape` is given. Not undoable.",
+         {"document": DOCUMENT_PROP, "layer": LAYER_PROP,
+          "find": {"type": "string"},
+          "replace": {"type": "string"},
+          "shape": {"type": ["string", "integer"],
+                    "description": "Shape name or index from list_shapes."}},
+         required=["find", "replace"]),
+
+    tool("remove_shapes",
+         "Delete shapes from a vector layer by name or list_shapes index. Not "
+         "undoable.",
+         {"document": DOCUMENT_PROP, "layer": LAYER_PROP,
+          "shapes": {"type": "array", "minItems": 1,
+                     "items": {"type": ["string", "integer"]}}},
+         required=["shapes"]),
+
+    tool("render",
+         "Convert an .svg or .kra file to png, kra, jpg, ... without leaving a "
+         "document open. Works whether or not Krita is running.",
+         {"input": {"type": "string", "description": "Absolute source path."},
+          "outputs": {"type": "array", "minItems": 1,
+                      "items": {"type": "string"},
+                      "description": "Absolute output paths, e.g. a .png and "
+                                     "a .kra."},
+          "overwrite": {"type": "boolean", "default": False}},
+         required=["input", "outputs"], local=_render),
+
+    tool("start_krita",
+         "Start Krita and wait until its bridge answers. Safe to call when it "
+         "is already running.",
+         {"timeout": {"type": "number", "default": 60, "minimum": 1,
+                      "maximum": 300}},
+         local=_start_krita),
 
     tool("apply_filter",
          "Run one of Krita's filters over a layer, optionally limited to a "
@@ -766,11 +1049,26 @@ def call_tool(name, arguments):
                 "- " + line for line in problems)))
 
     args = dict(arguments)
+    if spec["_local"] is not None:
+        try:
+            return [{"type": "text", "text": _summarise(spec["_local"](args))}]
+        except ValueError as exc:  # malformed SVG
+            raise BridgeError("invalid_request", str(exc))
     op = spec["_op"]
     if spec["_transform"] is not None:
-        op, args = spec["_transform"](args)
+        try:
+            op, args = spec["_transform"](args)
+        except ValueError as exc:
+            raise BridgeError("invalid_request", str(exc))
 
     result = BRIDGE.call(op, args)
+
+    if op == "run_python" and not result.get("ok"):
+        raise BridgeError(
+            "script_error",
+            result.get("exception", "the script failed"),
+            result.get("traceback", "") + result.get("stdout", ""),
+        )
 
     if spec["_image"] and isinstance(result, dict) and result.get("png_base64"):
         png = result.pop("png_base64")
@@ -864,10 +1162,11 @@ class Server:
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             "instructions": (
-                "Drives a running Krita instance. Call `status` to see open "
-                "documents, `inspect_document` for the layer tree, `draw` to "
-                "paint onto a paint layer, and `get_image` to look at the "
-                "result. If nothing responds, run `self_test`."
+                "Drives Krita. If it does not answer, call `start_krita`. For "
+                "diagrams and labels use vector layers: `add_svg`, "
+                "`list_shapes`, `edit_text`, `remove_shapes`. To only convert "
+                "an SVG or .kra file, call `render`. Use `draw` for pixels. "
+                "Check your work with `get_image`."
             ),
         }
 

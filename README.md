@@ -2,9 +2,13 @@
 
 # Krita MCP
 
-An MCP server that lets Claude drive [Krita](https://krita.org): create
-documents, build layer stacks, paint shapes and text, run filters, export
-files — and *look at the canvas it just made*.
+An MCP server that lets an AI agent drive [Krita](https://krita.org): create
+documents, build layer stacks, paint shapes and text, **add and edit vector
+diagrams**, run filters, export files — and *look at the canvas it just made*.
+
+> This is a fork of [SanSaSane/krita-mcp](https://github.com/SanSaSane/krita-mcp),
+> tailored for coding agents such as omp, Codex and Claude Code. See
+> [What this fork changes](#what-this-fork-changes).
 
 The banner above was painted by Claude through this bridge. So was
 [the example poster](docs/example-poster.png). No hand-editing, no image
@@ -16,10 +20,40 @@ libraries — just tool calls.
 
 ---
 
+## What this fork changes
+
+**Agent workflow**
+
+- `start_krita` starts Krita and waits for the bridge, so an agent needs no
+  manual step.
+- `render` turns an `.svg` or `.kra` into PNG, `.kra` and other formats, with
+  Krita open or closed.
+- `add_svg`, `list_shapes`, `edit_text` and `remove_shapes` keep diagrams as
+  editable vector shapes.
+- `add_svg` and `render` make `<use>`, `<symbol>` and inherited fonts survive
+  Krita's SVG importer.
+
+**Safety**
+
+- Saving or exporting over an existing file needs `overwrite: true`.
+- The token file is readable by its owner only (and SYSTEM on Windows). The
+  bridge does not start if it cannot protect the file.
+- `/health` needs the token, like every other route.
+- A request that times out before it starts is cancelled. A sent request is
+  never sent again.
+
+**Fixes**
+
+- `get_pixel` reads vector and group layers.
+- A failing `run_python` script is reported as an error.
+
+**Changed behaviour** to check when moving from upstream: `/health` without a
+token now returns 401, and overwriting needs the flag above.
+
 ## Why it's useful
 
-Claude can't see what it's doing in most creative tools. Here it can:
-`get_image` renders the canvas and hands back a PNG, so Claude draws, looks at
+An agent can't see what it's doing in most creative tools. Here it can:
+`get_image` renders the canvas and hands back a PNG, so the agent draws, looks at
 the result, notices the gradient banded or the reflection looks like a
 staircase, and fixes it. That loop is the whole point.
 
@@ -68,7 +102,7 @@ python mcp_server.py --selftest
 ```
 
 ```
-health: Krita 5.3.3, plugin 1.0.0, 31 operations
+health: Krita 5.3.5, plugin 1.1.0, 36 operations
   [ok] krita_instance         5.3.3
   [ok] create_document        64x48
   [ok] pixel_channel_order    read back r=255 g=0 b=0 on a little-endian host
@@ -89,6 +123,16 @@ Inside Krita, *Tools → Scripts* now has **Start/Stop MCP Bridge** and
 claude mcp add krita -- python /absolute/path/to/mcp_server.py
 ```
 
+**Codex** — add to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.krita]
+command = "python"
+args = ["/absolute/path/to/mcp_server.py"]
+```
+
+**omp** — add the same `krita` entry as below to `~/.omp/agent/mcp.json`.
+
 **Claude Desktop** — add to `claude_desktop_config.json`
 (`%APPDATA%\Claude\` on Windows, `~/Library/Application Support/Claude/` on
 macOS):
@@ -104,7 +148,8 @@ macOS):
 }
 ```
 
-Restart the client. Krita must be running for the tools to do anything.
+Restart the client. If Krita is closed, the agent calls `start_krita`; only
+`render` works without it.
 
 ## Try it
 
@@ -125,6 +170,12 @@ Restart the client. Krita must be running for the tools to do anything.
 | `create_document` / `open_document` | Make or load a document |
 | `save_document` / `export_document` | Save in place or save-as; export to PNG/JPEG/etc. |
 | `close_document` | Close a document (see *Known issue*) |
+| `start_krita` | Start Krita and wait for the bridge |
+| `render` | Convert `.svg`/`.kra` files, with Krita open or closed |
+| `add_svg` | Add editable vector shapes from SVG |
+| `list_shapes` | Name, type, bounds and text of each vector shape |
+| `edit_text` | Find and replace label text in place |
+| `remove_shapes` | Delete vector shapes by name or index |
 | `transform_image` | resize canvas, scale, rotate, crop, flatten |
 | `create_layer` / `set_layer` / `delete_layer` | Layer stack management |
 | `duplicate_layer` / `move_layer` / `merge_layer_down` | Restacking and merging |
@@ -157,6 +208,21 @@ Layers are reported in docker order, top first. Reference one by name
 `"uuid:…"`. Omit it for the active layer. Listings return all of these, so
 there's always an unambiguous way to name a layer.
 
+### Vector diagrams
+
+`add_svg` maps one SVG pixel to one canvas pixel at any document resolution. An
+unknown layer name creates that vector layer. A `<g>` arrives as one shape, so
+give it an `id` to name it.
+
+Limits:
+
+- Vector shape changes are not undoable.
+- `edit_text` matches within one text run.
+- `edit_text` refuses a shape painted with a gradient or pattern. Remove it and
+  add it again.
+- `render` from the command line needs Krita either closed or open with the
+  bridge enabled.
+
 ## How it works
 
 ```
@@ -187,9 +253,9 @@ composite ops and accepts any string, silently rendering unknown ids as Normal.
 `set_layer` canonicalises the ids it knows and warns on anything else, so a typo
 is visible rather than silent.
 
-**Direct pixel access needs RGBA/8-bit.** `draw`, `get_pixel` and per-layer
-`get_image` refuse other colour spaces with a clear message. The merged
-`get_image` works regardless.
+**Direct pixel access needs RGBA/8-bit.** `draw`, per-layer `get_pixel` and
+per-layer `get_image` refuse other colour spaces with a clear message. The
+merged `get_image` works regardless.
 
 ## Known issue: closing documents can crash Krita
 
@@ -231,16 +297,18 @@ entry with no matching completion names the operation that killed it.
 
 ```bash
 python mcp_server.py --selftest    # quick health check inside Krita
-python test_mcp.py                 # full suite, 77 checks
+python test_mcp.py                 # full suite, 93 checks, needs Krita
 python test_mcp.py -v              # ...printing every tool result
+python test_fork.py                # SVG, token file and request handling
+python test_schema.py              # tool argument schemas, no Krita needed
 python example_poster.py           # paint the example poster
 python example_banner.py           # paint this README's banner
 ```
 
 `test_mcp.py` spawns `mcp_server.py` and speaks real JSON-RPC to it, so a pass
 covers the whole chain: protocol handshake, tool schemas, every tool against a
-live Krita, pixel-exact drawing results, and the error paths. It cleans up after
-itself.
+live Krita, pixel-exact drawing results, and the error paths. It leaves the
+vector test document open, because closing documents can crash Krita.
 
 Diagnostics:
 
@@ -265,6 +333,8 @@ objects already exist.
 
 ```
 mcp_server.py              MCP server (stdlib only) + CLI
+svgprep.py                 SVG rewrites Krita needs
+test_fork.py               offline tests for this fork's changes
 install.ps1 / install.sh   install and enable the plugin
 dev_reload.ps1             hot-reload during development
 test_mcp.py                end-to-end suite over real JSON-RPC
@@ -297,13 +367,14 @@ Environment variables, read by both halves:
 | --- | --- |
 | `KRITA_MCP_STATE_DIR` | Override where the discovery file lives |
 | `KRITA_MCP_TRACE` | Set to `1` before starting Krita to log every operation |
+| `KRITA_EXE` | Krita program to launch, if not in the usual place |
 | `KRITA_MCP_PORT` / `KRITA_MCP_TOKEN` | Skip discovery and connect directly |
 
 ## Platform support
 
-Developed and tested on **Windows 10 with Krita 5.3.3**. The code paths for
-Linux and macOS are implemented — resource folders, config locations, the
-installer — but have not been run there. Reports welcome.
+This fork was tested on **Windows 11 with Krita 5.3.5**; upstream on Windows 10
+with Krita 5.3.3. The Linux and macOS code paths are implemented — resource
+folders, config locations, the installer — but have not been run there.
 
 ## License
 

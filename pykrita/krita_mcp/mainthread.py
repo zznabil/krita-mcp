@@ -45,7 +45,7 @@ class MainThreadError(Exception):
 
 class _Job(object):
     __slots__ = ("fn", "event", "result", "failed", "kind", "type_name",
-                 "message", "formatted")
+                 "message", "formatted", "lock", "started", "cancelled")
 
     def __init__(self, fn):
         self.fn = fn
@@ -56,6 +56,9 @@ class _Job(object):
         self.type_name = ""
         self.message = ""
         self.formatted = ""
+        self.lock = threading.Lock()
+        self.started = False
+        self.cancelled = False
 
 
 class MainThreadInvoker(QObject):
@@ -78,6 +81,11 @@ class MainThreadInvoker(QObject):
             # to the queue and pick it up once the outer one has finished.
             QTimer.singleShot(0, lambda: self._execute(job))
             return
+
+        with job.lock:
+            if job.cancelled:  # the caller gave up and was told it never ran
+                return
+            job.started = True
 
         self._busy = True
         try:
@@ -109,11 +117,20 @@ class MainThreadInvoker(QObject):
         job = _Job(fn)
         self._submit.emit(job)
         if not job.event.wait(timeout):
-            raise MainThreadTimeout(
-                "Krita's UI thread did not respond within {0:g}s. It is most "
-                "likely blocked by a modal dialog or a long running "
-                "operation.".format(timeout)
-            )
+            with job.lock:
+                job.cancelled = not job.started
+            if not job.event.is_set():
+                raise MainThreadTimeout(
+                    "Krita's UI thread did not respond within {0:g}s. It is "
+                    "most likely blocked by a modal dialog or a long running "
+                    "operation. {1}".format(
+                        timeout,
+                        "The operation was cancelled and will not run."
+                        if job.cancelled
+                        else "The operation has started and may still finish: check "
+                        "the document before repeating it.",
+                    )
+                )
         if job.failed:
             raise MainThreadError(job.kind, job.type_name, job.message,
                                   job.formatted)

@@ -113,7 +113,9 @@ def main():
              "size": 30, "italic": True, "color": "#e4bfa4"},
         ]})
 
-        client.call("export_document", {"document": DOC, "path": out})
+        client.call(
+            "export_document", {"document": DOC, "path": out, "overwrite": True}
+        )
         print("banner -> {0} ({1} bytes)".format(out, os.path.getsize(out)))
 
         payload, image = client.call("get_image", {"document": DOC,

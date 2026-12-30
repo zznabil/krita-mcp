@@ -474,10 +474,10 @@ def main():
         check("run_python returned a value",
               isinstance(got.get("result", {}).get("docs"), int), str(got))
 
-        got, _ = client.ok("run_python", {"code": "raise ValueError('boom')"})
+        result = client.call("run_python", {"code": "raise ValueError('boom')"})
         check("run_python reports errors without killing the bridge",
-              got.get("ok") is False and "boom" in got.get("exception", ""),
-              str(got)[:200])
+              result.get("isError") is True and "boom" in _text_of(result),
+              _text_of(result)[:200])
 
         client.ok("set_selection", {"document": doc_name, "mode": "rect",
                                     "x": 0, "y": 0, "width": 20, "height": 20})
@@ -552,6 +552,23 @@ def main():
         check("exported png reopens", got.get("width") == 150, str(got))
         client.ok("close_document", {"document": got.get("name"),
                                      "discard_changes": True})
+
+        result = client.call(
+            "export_document", {"document": doc_name, "path": png_path}
+        )
+        check(
+            "export refuses to replace a file",
+            "exists" in _text_of(result),
+            _text_of(result)[:160],
+        )
+        client.ok(
+            "export_document",
+            {"document": doc_name, "path": png_path, "overwrite": True},
+        )
+
+        # ---------------------------------------------------------------
+        section("vector shapes")
+        vector_section(client, tmpdir)
 
         # ---------------------------------------------------------------
         section("error handling")
@@ -654,6 +671,165 @@ def main():
         for line in client.stderr_lines[-40:]:
             print("  " + line)
     return 1 if FAIL else 0
+
+
+def vector_section(client, tmpdir):
+    """Editable shapes, on their own document (left open: see close crash)."""
+    name = "mcp vector test {0}".format(os.getpid())
+    client.ok(
+        "create_document",
+        {
+            "width": 400,
+            "height": 300,
+            "name": name,
+            "resolution_dpi": 300,
+            "background": "#ffffff",
+        },
+    )
+    head = '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"'
+    diagram = (
+        head + ' font-family="Segoe UI"><defs><symbol id="box" '
+        'viewBox="0 0 10 10"><rect width="10" height="10" fill="#cc0000"/>'
+        '</symbol></defs><use id="icon" href="#box" x="20" y="20" width="60" '
+        'height="60"/><g id="label" font-size="24"><text x="200" y="150" '
+        'text-anchor="middle">Services block</text></g></svg>'
+    )
+    got, _ = client.ok(
+        "add_svg", {"document": name, "layer": "Diagram", "svg": diagram}
+    )
+    shapes = {s["name"]: s for s in got["shapes"]}
+    check(
+        "add_svg made a vector layer with both shapes",
+        got["layer"] == "Diagram" and {"icon", "label"} <= set(shapes),
+        str(got)[:300],
+    )
+    bounds = shapes["icon"]["bounds"]
+    check(
+        "<use> survived at canvas-pixel size",
+        abs(bounds["x"] - 20) < 1 and abs(bounds["width"] - 60) < 1,
+        str(bounds),
+    )
+    label = shapes["label"]
+    check(
+        "inherited font size reached the text",
+        label["bounds"]["height"] > 16,
+        str(label["bounds"]),
+    )
+    got, _ = client.ok(
+        "get_pixel", {"document": name, "x": 50, "y": 50, "layer": "Diagram"}
+    )
+    check("inlined symbol is painted", "#cc0000" in str(got).lower(), str(got))
+
+    got, _ = client.ok(
+        "add_svg",
+        {
+            "document": name,
+            "layer": "Diagram",
+            "svg": head + '><rect id="cover" x="10" y="10" width="40" height="40" '
+            'fill="#0000cc"/></svg>',
+        },
+    )
+    check(
+        "new shapes land on top",
+        got["shapes"][-1]["name"] == "cover",
+        str([s["name"] for s in got["shapes"]]),
+    )
+
+    got, _ = client.ok(
+        "edit_text",
+        {
+            "document": name,
+            "layer": "Diagram",
+            "find": "Services block",
+            "replace": "Server farm",
+        },
+    )
+    order = [s["name"] for s in got["shapes"]]
+    edited = next(s for s in got["shapes"] if s["name"] == "label")
+    check(
+        "edit_text replaced the label", edited.get("text") == "Server farm", str(edited)
+    )
+    check(
+        "edit_text kept the stacking order",
+        order == ["icon", "label", "cover"],
+        str(order),
+    )
+    centre = edited["bounds"]["x"] + edited["bounds"]["width"] / 2
+    check(
+        "edit_text kept the text centred", abs(centre - 200) < 4, str(edited["bounds"])
+    )
+
+    got, _ = client.ok(
+        "add_svg",
+        {
+            "document": name,
+            "layer": "Labels",
+            "svg": head + '><text id="lone" x="120" y="220" font-size="20">Rack A</text>'
+            '<g id="group"><rect x="250" y="200" width="20" height="20"/>'
+            '<text transform="translate(280 240) rotate(10)" font-size="20">'
+            "Rack A</text></g></svg>",
+        },
+    )
+    placed = [s["bounds"] for s in got["shapes"]]
+    got, _ = client.ok(
+        "edit_text",
+        {"document": name, "layer": "Labels", "find": "Rack A", "replace": "Rack B"},
+    )
+    moved = [s["bounds"] for s in got["shapes"]]
+    check(
+        "edit_text left lone and grouped labels in place at 300 dpi",
+        got["replaced"] == 2
+        and all(abs(a[k] - b[k]) < 3 for a, b in zip(placed, moved) for k in a),
+        str((placed, moved)),
+    )
+
+    result = client.call(
+        "edit_text",
+        {"document": name, "layer": "Diagram", "find": "absent", "replace": "x"},
+    )
+    check(
+        "edit_text reports text it cannot find",
+        result.get("isError") is True,
+        _text_of(result)[:160],
+    )
+
+    got, _ = client.ok(
+        "remove_shapes", {"document": name, "layer": "Diagram", "shapes": ["cover"]}
+    )
+    check(
+        "remove_shapes removed one",
+        [s["name"] for s in got["shapes"]] == ["icon", "label"],
+        str(got)[:200],
+    )
+
+    source = os.path.join(tmpdir, "render.svg")
+    with open(source, "w", encoding="utf-8") as handle:
+        handle.write(diagram)
+    outputs = [os.path.join(tmpdir, "render.png"), os.path.join(tmpdir, "render.kra")]
+    before, _ = client.ok("status")
+    got, _ = client.ok("render", {"input": source, "outputs": outputs})
+    check(
+        "render wrote every output",
+        all(os.path.getsize(p) > 0 for p in outputs),
+        str(got),
+    )
+    after, _ = client.ok("status")
+    check(
+        "render left no document open",
+        len(after["documents"]) == len(before["documents"]),
+        str(after)[:300],
+    )
+    check(
+        "render cleaned up its temporary file",
+        not [n for n in os.listdir(tmpdir) if ".prep" in n],
+        str(os.listdir(tmpdir)),
+    )
+    got, _ = client.ok("start_krita")
+    check(
+        "start_krita is a no-op when running",
+        got.get("already_running") is True,
+        str(got),
+    )
 
 
 def cleanup_section(client, doc_name):
