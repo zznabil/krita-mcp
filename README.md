@@ -21,9 +21,9 @@
 
 | Fix in place, don't redraw | Editable vectors |
 | :---: | :---: |
-| <img src="docs/demo-patch.gif" width="420" alt="A typo and a wire are replaced by name"> | <img src="docs/demo-vector.gif" width="420" alt="Shapes are aligned, moved, restyled and relabelled"> |
+| <img src="docs/demo-patch.gif" width="390" alt="A typo and a wire are replaced by name"> | <img src="docs/demo-vector.gif" width="390" alt="Shapes are aligned, moved, restyled and relabelled"> |
 | **Layers, filters, styles** | **Big drawings, layer by layer** |
-| <img src="docs/demo-filters.gif" width="420" alt="Filters and layer styles applied in turn"> | <img src="docs/demo-network.gif" width="420" alt="A campus network diagram being drawn"> |
+| <img src="docs/demo-filters.gif" width="390" alt="Filters and layer styles applied in turn"> | <img src="docs/demo-network.gif" width="390" alt="A campus network diagram being drawn"> |
 
 <sub>Recorded from a running Krita. <code>python docs/make_demos.py</code> replays the first four through real MCP calls; the network drawing was scripted shape by shape.</sub>
 
