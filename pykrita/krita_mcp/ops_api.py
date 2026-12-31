@@ -8,6 +8,7 @@ target or an argument.
 """
 
 import base64
+import contextlib
 import itertools
 import re
 
@@ -17,7 +18,6 @@ from .compat import (
     QByteArray,
     QColor,
     QImage,
-    QObject,
     QPainterPath,
     QPoint,
     QPointF,
@@ -45,15 +45,30 @@ _CLASSES = (
     "GuidesConfig KisCubicCurve KisCubicCurvePoint"
 ).split()
 CLASSES = {n: getattr(libkis, n) for n in _CLASSES if hasattr(libkis, n)}
-_QOBJECT = set(dir(QObject))
 _BLOCKED = {
     ("Document", "close"): "closing this way can crash Krita; use tool "
     "`document`, action `close_document`",
     ("Window", "close"): "it can discard unsaved work; close documents with "
     "`close_document`",
 }
-# Methods whose first argument is a file that gets written.
-_WRITES = {("Document", "saveAs"), ("Document", "exportImage"), ("Node", "save")}
+# Methods whose first argument is a file that gets written, now or by a later
+# `save`.
+_WRITES = {
+    ("Document", "saveAs"),
+    ("Document", "exportImage"),
+    ("Document", "setFileName"),
+    ("Node", "save"),
+}
+# Calls that read or write a file. Krita asks for their options in a modal
+# dialog, which stalls the bridge, unless batch mode is on.
+_FILE_IO = {
+    ("Document", "save"),
+    ("Document", "saveAs"),
+    ("Document", "exportImage"),
+    ("Document", "importAnimation"),
+    ("Node", "save"),
+    ("Krita", "openDocument"),
+}
 # No-argument calls that change the image.
 _CHANGES = {
     "flatten",
@@ -82,11 +97,11 @@ def _defined(cls):
     """{name: [signature, ...]} of the methods `cls` itself adds."""
     out = {}
     for name in vars(cls):
-        if name.startswith("_") or name in _QOBJECT:
+        if name.startswith("_"):
             continue
         doc = getattr(getattr(cls, name), "__doc__", None) or ""
         lines = [l for l in doc.splitlines() if l.startswith(name + "(")]
-        if lines:  # signals have no call signature
+        if lines:  # signals and inherited Qt internals have no call signature
             out[name] = lines
     return out
 
@@ -398,7 +413,7 @@ def _overview():
         "classes": [
             " < ".join(k.__name__ for k in _lineage(c)) for c in CLASSES.values()
         ],
-        "next": 'give `target` for its method names, or `help` to search them',
+        "next": "give `target` for its method names, or `help` to search them",
     }
 
 
@@ -416,6 +431,34 @@ def _search(text, classes):
         if matches:
             found[cls.__name__] = matches
     return found
+
+
+@contextlib.contextmanager
+def _batch_mode(targets):
+    """Batch mode on for `targets`, restored afterwards."""
+    saved = [(t, t.batchmode()) for t in targets]
+    try:
+        for target, _ in saved:
+            target.setBatchmode(True)
+        yield
+    finally:
+        for target, before in saved:
+            target.setBatchmode(before)
+
+
+def _changed_document(target, args, named):
+    """The document a call changed: the target, the one holding a layer the
+    call used, the one `document` names, else the active one."""
+    app = libkis.Krita.instance()
+    if isinstance(target, libkis.Document):
+        return target
+    for node in [target] + args:
+        if isinstance(node, libkis.Node):
+            uid = node.uniqueId()
+            for doc in app.documents():
+                if doc.nodeByUniqueID(uid) is not None:
+                    return doc
+    return named or app.activeDocument()
 
 
 @op("api", timeout=180.0, mutates=True)
@@ -503,14 +546,23 @@ def op_api(params):
     owners = {k.__name__ for k in cls.__mro__}
     if any((o, method) in _WRITES for o in owners) and args:
         args[0] = _abspath(args[0], "path")
-        _guard_overwrite(args[0], params)
+        own = target.fileName() if method == "setFileName" else None
+        _guard_overwrite(args[0], params, own=own)
     if method == "openDocument":
         args[0] = _abspath(args[0], "path")
 
-    value = getattr(target, method)(*args)
+    app = libkis.Krita.instance()
+    name = params.get("document")
+    named = resolve_document(name) if name else None
+    quiet = []
+    if any((o, method) in _FILE_IO for o in owners):
+        quiet = [app, target] if isinstance(target, libkis.Document) else [app]
+    with _batch_mode(quiet):
+        value = getattr(target, method)(*args)
 
     out = {}
-    app = libkis.Krita.instance()
+    if method == "openDocument" and value is not None:
+        value.setBatchmode(app.batchmode())  # it inherited the forced mode
     if (
         isinstance(target, libkis.Krita)
         and value is not None
@@ -522,7 +574,7 @@ def op_api(params):
             app.setActiveDocument(value)
             out["view_added"] = True
     if method in _CHANGES or (args and returns in (None, "bool")):
-        doc = target if isinstance(target, libkis.Document) else app.activeDocument()
+        doc = _changed_document(target, args, named)
         if doc is not None and cls.__name__ not in (
             "Krita",
             "Window",

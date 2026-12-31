@@ -3,8 +3,8 @@
 
     python test_api.py       # add -v to print each tool result
 
-Krita must be running with the MCP Bridge plugin enabled. Only a document
-named api-test is created, and it is closed at the end.
+Krita must be running with the MCP Bridge plugin enabled. Only documents
+named api-test and api-test-b are created, and they are closed at the end.
 """
 
 import base64
@@ -12,11 +12,13 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 
 import test_mcp
 from test_mcp import Client, check, section
 
 NAME = "api-test"
+OTHER = "api-test-b"
 
 
 def main():
@@ -58,24 +60,35 @@ def main():
     try:
         section("discovery")
         overview = api()
-        check("first level lists classes, not methods",
-              "GroupLayer < Node" in overview["classes"]
-              and "paintPath" not in str(overview), str(overview)[:300])
+        check(
+            "first level lists classes, not methods",
+            "GroupLayer < Node" in overview["classes"]
+            and "paintPath" not in str(overview),
+            str(overview)[:300],
+        )
         got = api("krita")
-        check("a target alone lists method names only",
-              "createDocument" in got["methods"]
-              and not any("(" in name for name in got["methods"]),
-              str(got)[:200])
+        check(
+            "a target alone lists method names only",
+            "createDocument" in got["methods"]
+            and not any("(" in name for name in got["methods"]),
+            str(got)[:200],
+        )
         got = api("GroupLayer")
-        check("inherited methods are left to their own class",
-              got["inherits"] == ["Node"] and "setOpacity" not in got["methods"],
-              str(got)[:200])
+        check(
+            "inherited methods are left to their own class",
+            got["inherits"] == ["Node"] and "setOpacity" not in got["methods"],
+            str(got)[:200],
+        )
         got = api("GroupLayer", help="opacity")["matches"]
-        check("help under a target includes inherited signatures",
-              any(s.startswith("setOpacity(") for s in got["Node"]), str(got))
+        check(
+            "help under a target includes inherited signatures",
+            any(s.startswith("setOpacity(") for s in got["Node"]),
+            str(got),
+        )
         got = api(help="gradient")["matches"]
-        check("help without a target searches every class",
-              "View" in got, str(got)[:300])
+        check(
+            "help without a target searches every class", "View" in got, str(got)[:300]
+        )
         got = api("document", "flatten", help="flatten")["matches"]
         check("help never calls", "Document" in got, str(got))
 
@@ -171,6 +184,59 @@ def main():
         api(curve, "setPoints", [[0, 0], [0.5, 0.8], [1, 1]])
         check("tone curve serialises", "0.5,0.8" in value(curve, "toString"))
 
+        section("other documents and file dialogs")
+        api("krita", "createDocument", 50, 50, OTHER, "RGBA", "U8", "", 96.0)
+        api(
+            ink,
+            "setPixelData",
+            {"base64": base64.b64encode(red).decode()},
+            20,
+            20,
+            10,
+            10,
+        )
+        got = client.ok("get_pixel", {"document": NAME, "x": 25, "y": 25})[0]["rgba"]
+        check(
+            "a layer handle refreshes its own document, not the active one",
+            got == [255, 0, 0, 255],
+            str(got),
+        )
+        check(
+            "a new document asks for export options",
+            value("document:" + NAME, "batchmode") is False,
+        )
+        png = os.path.join(folder, "api.png")
+        check(
+            "exportImage opens no dialog",
+            value("document:" + NAME, "exportImage", png, {}) is True,
+        )
+        check("batch mode is restored", value("document:" + NAME, "batchmode") is False)
+        ink_png = os.path.join(folder, "ink.png")
+        api(ink, "save", ink_png, 96.0, 96.0, {})  # returns nothing
+        check("Node.save opens no dialog", os.path.exists(ink_png))
+        check("a layer export keeps handles", value(ink, "name") == "ink")
+        info = handle("InfoObject", "new")
+        api(info, "setProperty", "alpha", False)
+        check(
+            "InfoObject.property is exposed", value(info, "property", "alpha") is False
+        )
+        check(
+            "GroupShape.children is exposed", "children" in api("GroupShape")["methods"]
+        )
+
+        other = handle("document:" + OTHER, "rootNode")
+        active = value(handle("view", "document"), "name")
+        check("the second document is active", active == OTHER, str(active))
+        if active == OTHER:  # file_close closes whatever is active
+            api("document:" + OTHER, "setModified", False)
+            client.ok("trigger_action", {"name": "file_close"})
+            for _ in range(50):  # the action runs after the reply
+                documents = client.ok("status")[0]["documents"]
+                if OTHER not in [doc["name"] for doc in documents]:
+                    break
+                time.sleep(0.1)
+            refused("is gone", other, "name")
+
         section("safety")
         refused("blocked", "document", "close")
         refused("Similar: opacity, setOpacity", "node:ink", "opaci")
@@ -178,22 +244,25 @@ def main():
         refused("takes 1", "node:ink", "setOpacity")
         refused("Not a colour", "view", "setForeGroundColor", "nocolour")
         path = os.path.join(folder, "api.kra")
-        api("document", "setBatchmode", True)
+        document = "document:" + NAME
         check(
             "saveAs writes",
-            value("document", "saveAs", path) is True and os.path.getsize(path) > 0,
+            value(document, "saveAs", path) is True and os.path.getsize(path) > 0,
         )
-        refused("exists", "document", "saveAs", path)
+        refused("exists", document, "saveAs", path)
         check(
             "overwrite=true replaces",
-            value("document", "saveAs", path, overwrite=True) is True,
+            value(document, "saveAs", path, overwrite=True) is True,
         )
+        refused("exists", document, "setFileName", png)
 
+        ink = handle("document", "rootNode")
         client.ok("close_document", {"document": NAME, "discard_changes": True})
         refused("is gone", ink, "name")
     finally:
         for doc in client.ok("status")[0]["documents"]:
-            if doc["name"] == NAME or (doc["file_name"] or "").endswith("api.kra"):
+            name = doc["file_name"] or ""
+            if doc["name"] in (NAME, OTHER) or name.endswith("api.kra"):
                 client.ok(
                     "close_document", {"document": doc["name"], "discard_changes": True}
                 )

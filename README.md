@@ -223,14 +223,15 @@ It discloses that list level by level, so an agent loads only what it needs:
   `node:<layer>`, `selection`, a class name, or a `$` handle. `new` on a class
   builds a `Selection`, `InfoObject`, `ManagedColor` or `Filter`.
 - Objects come back as `$1`, `$2`… handles. Use one as a target or an argument.
-  Closing a document drops all handles.
+  Closing a document, by any route, drops all handles.
 - Arguments are positional JSON: colours `"#rrggbb"`, points `[x,y]`, rects
   `[x,y,w,h]`, paths `[[x,y],...,"Z"]`, layers and resources by name, bytes as
   `{"base64": ...}`.
-- `api` calls Krita as it is. It adds two guards: `Document.close` and
-  `Window.close` are blocked, and `saveAs`, `exportImage` and `Node.save` need
-  `"overwrite": true` to replace a file. `save` still writes over the opened
-  file.
+- `api` calls Krita as it is, with three guards. `Document.close` and
+  `Window.close` are blocked. `saveAs`, `exportImage`, `setFileName` and
+  `Node.save` need `"overwrite": true` to point at an existing file. Calls that
+  read or write a file run in batch mode, so no options dialog can stall Krita.
+  `save` still writes over the opened file.
 
 **Upgrading from 2.x:** the recipe actions are gone, with the `diagram`,
 `building`, `chart`, `page`, `comic` and `media` tools. Build the same results

@@ -63,8 +63,11 @@ if ($running.Count -gt 0 -and -not $Force) {
 }
 
 $key = "enable_$pluginName"
+# kritarc is UTF-8 without a byte-order mark. Windows PowerShell's Get-Content
+# and Set-Content would garble non-ASCII text and add a mark, compounding on
+# every run.
 if (Test-Path $kritarc) {
-    $lines = [System.Collections.Generic.List[string]](Get-Content $kritarc)
+    $lines = [System.Collections.Generic.List[string]][System.IO.File]::ReadAllLines($kritarc)
 } else {
     $lines = [System.Collections.Generic.List[string]]@()
 }
@@ -89,7 +92,10 @@ if ($sectionStart -lt 0) {
     for ($i = $sectionStart + 1; $i -lt $sectionEnd; $i++) {
         if ($lines[$i] -match "^\s*$key\s*=") { $existing = $i; break }
     }
-    if ($existing -ge 0) {
+    if ($existing -ge 0 -and $lines[$existing] -eq "$key=true") {
+        Write-Host "$key is already on in $kritarc" -ForegroundColor Green
+        $lines = $null  # nothing to change, so leave the file alone
+    } elseif ($existing -ge 0) {
         $lines[$existing] = "$key=true"
         Write-Host "Set $key=true in $kritarc" -ForegroundColor Green
     } else {
@@ -98,7 +104,9 @@ if ($sectionStart -lt 0) {
     }
 }
 
-Set-Content -Path $kritarc -Value $lines -Encoding utf8
+if ($null -ne $lines) {
+    [System.IO.File]::WriteAllLines($kritarc, $lines)  # UTF-8, no mark
+}
 
 Write-Host ''
 Write-Host 'Done. Start Krita, then verify with:' -ForegroundColor Cyan

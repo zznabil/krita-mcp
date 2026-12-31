@@ -46,7 +46,7 @@ GROUPS = {
         "align_shapes remove_shapes",
     ),
     "animation": (
-        "Animation frames and video clips.",
+        "Animation frames.",
         "import_animation set_frame",
     ),
     "export": (

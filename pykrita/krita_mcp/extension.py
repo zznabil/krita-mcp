@@ -38,6 +38,9 @@ class KritaMcpExtension(Extension):
 
         notifier = krita.notifier()
         notifier.setActive(True)
+        # However a document gets closed, no `api` handle may outlive it: a
+        # Shape wrapper points straight at memory that closing frees.
+        notifier.imageClosed.connect(lambda *_: ops.HANDLES.clear())
         try:
             notifier.applicationClosing.connect(self._on_closing)
         except Exception:
