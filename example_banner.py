@@ -14,7 +14,7 @@ from example_poster import Client, bird, ridge
 
 W, H = 1600, 500
 HORIZON = 330
-DOC = "Krita MCP banner"
+DOC = "Krita Raw MCP banner"
 
 
 def main():
@@ -96,20 +96,20 @@ def main():
                              "commands": water})
 
         client.call("draw", {"document": DOC, "layer": "Birds", "commands": [
-            bird(430, 132, 20, "#241b33", 3.0),
-            bird(512, 100, 15, "#241b33", 2.6),
-            bird(586, 146, 12, "#2d2340", 2.2),
-            bird(340, 178, 10, "#2d2340", 2.0),
-            bird(654, 92, 9, "#33284a", 1.8),
+            bird(910, 132, 20, "#241b33", 3.0),
+            bird(992, 100, 15, "#241b33", 2.6),
+            bird(1066, 146, 12, "#2d2340", 2.2),
+            bird(820, 178, 10, "#2d2340", 2.0),
+            bird(1134, 92, 9, "#33284a", 1.8),
         ]})
 
         client.call("draw", {"document": DOC, "layer": "Title", "commands": [
-            {"type": "text", "x": 72, "y": 62, "text": "KRITA × MCP",
-             "size": 76, "bold": True, "color": "#f7e7ce"},
-            {"type": "line", "x1": 78, "y1": 168, "x2": 560, "y2": 168,
+            {"type": "text", "x": 72, "y": 62, "text": "KRITA RAW MCP",
+             "size": 72, "bold": True, "color": "#f7e7ce"},
+            {"type": "line", "x1": 78, "y1": 168, "x2": 700, "y2": 168,
              "color": "#f6c177", "stroke_width": 2},
             {"type": "text", "x": 78, "y": 190,
-             "text": "let Claude paint in Krita",
+             "text": "every Krita utensil, in an agent's hand",
              "size": 30, "italic": True, "color": "#e4bfa4"},
         ]})
 

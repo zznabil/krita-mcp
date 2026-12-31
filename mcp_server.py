@@ -30,7 +30,7 @@ import tools_publish
 import tools_studio
 
 SERVER_NAME = "krita"
-SERVER_VERSION = "3.0.0"
+SERVER_VERSION = "3.1.0"
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 PREFERRED_PROTOCOL = "2025-06-18"
@@ -762,11 +762,19 @@ TOOLS = [
          "editable (svg has one <svg> root). One "
          "SVG px is one canvas pixel. `<use>`/`<symbol>` and inherited fonts "
          "are handled. A `<g>` becomes one shape. An unknown layer name creates "
-         "that vector layer. Not undoable.",
+         "that vector layer. To fix a drawing, set `replace` and send only the "
+         "changed elements; do not rebuild the layer. Not undoable.",
          {"document": DOCUMENT_PROP, "layer": LAYER_PROP,
           "svg": {"type": "string",
                   "description": "A whole <svg> document; give this or `path`."},
-          "path": {"type": "string", "description": "An .svg file to add."}},
+          "path": {"type": "string", "description": "An .svg file to add."},
+          "replace": {"type": "boolean", "default": False,
+                      "description": "Patch by name: every top-level element "
+                                     "needs an id. It replaces the shape with "
+                                     "that name, in the same stacking place; "
+                                     "new ids go on top; nothing else is "
+                                     "removed. Hand edits to a replaced shape "
+                                     "are lost. Needs `layer`."}},
          transform=_add_svg),
 
     tool("edit_text",

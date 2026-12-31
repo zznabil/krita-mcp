@@ -46,7 +46,7 @@ from .compat import (
 from . import imaging
 from .imaging import ImagingError, parse_color
 
-PLUGIN_VERSION = "3.0.0"
+PLUGIN_VERSION = "3.1.0"
 
 OPS = {}
 
@@ -1324,6 +1324,77 @@ def _vector_layer(doc, ref):
     return node
 
 
+def _require_editable(doc, node):
+    current = node
+    while current is not None and current.parentNode() is not None:
+        if current.locked():
+            raise OpError("Layer {0!r} is locked.".format(current.name()))
+        current = current.parentNode()
+
+
+# Children of <svg> that define something instead of drawing a shape.
+_NOT_SHAPES = frozenset((
+    "clipPath", "defs", "desc", "filter", "linearGradient", "marker", "mask",
+    "metadata", "namedview", "pattern", "radialGradient", "style", "symbol",
+    "title",
+))
+
+
+def _replacement_ids(svg):
+    """The id of every shape `svg` draws; replacing by name needs them all."""
+    try:
+        root = ET.fromstring(svg)
+    except ET.ParseError as exc:
+        raise OpError("The SVG is not well formed: {0}".format(exc))
+    ids = []
+    for child in root:
+        tag = child.tag.rsplit("}", 1)[-1]
+        if tag in _NOT_SHAPES:
+            continue
+        ident = child.get("id")
+        if not ident:
+            raise OpError(
+                "With replace, every top-level shape needs an id; a <{0}> has "
+                "none.".format(tag))
+        if ident in ids:
+            raise OpError("The id {0!r} is used twice.".format(ident))
+        ids.append(ident)
+    return ids
+
+
+# A tag, or a comment or CDATA section whose contents must be skipped.
+_TAG = re.compile(
+    r"<!--.*?-->|<!\[CDATA\[.*?\]\]>"
+    r"|<(/?)([A-Za-z_][\w.:-]*)(?:\"[^\"]*\"|'[^']*'|[^>\"'])*>",
+    re.DOTALL)
+_FONT = re.compile(r"(?<![\w-])font(?:-family)?\s*[:=]")
+
+
+def _default_font(svg):
+    """Give Arial to each <text> that neither names nor inherits a font.
+
+    Krita's own fallback is a thin monospace-like face; this matches add_text.
+    """
+    inherited = [False]
+
+    def visit(match):
+        tag, closing, name = match.group(0), match.group(1), match.group(2)
+        if name is None:
+            return tag
+        if closing:
+            if len(inherited) > 1:
+                inherited.pop()
+            return tag
+        named = inherited[-1] or bool(_FONT.search(tag))
+        if not tag.endswith("/>"):
+            inherited.append(named)
+        if name == "text" and not named:
+            return '<text font-family="Arial"' + tag[len("<text"):]
+        return tag
+
+    return _TAG.sub(visit, svg)
+
+
 def _shape_entry(doc, index, shape):
     box = shape.boundingBox()
     kx, ky = doc.xRes() / 72.0, doc.yRes() / 72.0
@@ -1381,8 +1452,13 @@ def op_add_svg(params):
     doc = resolve_document(params.get("document"))
     svg = str(_req(params, "svg"))
     ref = params.get("layer")
+    replace = _as_bool(_arg(params, "replace", False), "replace")
+    if replace and not ref:
+        raise OpError("replace needs `layer`, so the right drawing is patched.")
+    ids = _replacement_ids(svg) if replace else []
 
     node, parent, name = None, doc.rootNode(), "Vector"
+    created = False
     if ref:
         node, parent, name = _layer_to_write(doc, ref)
     else:
@@ -1390,27 +1466,69 @@ def op_add_svg(params):
         if active is not None and active.type() == "vectorlayer":
             node = active
     if node is None:
+        _require_editable(doc, parent)
         node = doc.createVectorLayer(name)
         parent.addChildNode(node, None)
+        created = True
     elif node.type() != "vectorlayer":
         raise OpError(
             "Layer {0!r} is a {1}, not a vector layer.".format(node.name(), node.type())
         )
+    else:
+        _require_editable(doc, node)
 
-    top = max([s.zIndex() for s in node.shapes()], default=-1)
-    if "font-family" not in svg and "font:" not in svg:
-        # Krita's fallback is a thin monospace-like face; match add_text.
-        svg = re.sub(r"<text\b", '<text font-family="Arial"', svg)
+    existing = _shapes(node)
+    names = [s.name() for s in existing]
+    for ident in ids:
+        if names.count(ident) > 1:
+            raise OpError(
+                "{0} shapes are named {1!r}; remove the extras first."
+                .format(names.count(ident), ident), kind="ambiguous")
+    top = max([s.zIndex() for s in existing], default=-1)
+    svg = _default_font(svg)
+
+    def give_up(message):
+        if created:
+            node.remove()
+        _repaint(doc)
+        raise OpError(message)
+
     added = node.addShapesFromSvg(svg)
     if not added:
-        raise OpError("Krita parsed no shapes from that SVG.")
-    for offset, shape in enumerate(sorted(added, key=lambda s: s.zIndex()), start=1):
-        shape.setZIndex(top + offset)
-        shape.update()
+        give_up("Krita parsed no shapes from that SVG.")
+    added = sorted(added, key=lambda s: s.zIndex())
+    result = {"layer": node.name(), "added": len(added)}
+    if replace:
+        fresh = {s.name(): s for s in added}
+        # Krita also makes shapes for hidden, zero-size and empty elements.
+        blank = [s for s in added if not s.visible()
+                 or max(s.boundingBox().width(), s.boundingBox().height()) < 0.01]
+        if blank or len(fresh) != len(added) or sorted(fresh) != sorted(ids):
+            for shape in added:
+                shape.remove()
+            give_up(
+                "Not every id would draw a visible shape of its own, so nothing "
+                "was changed. To delete a shape use remove_shapes.")
+        replaced = [n for n in names if n in fresh]
+        outdated = [s for s, n in zip(existing, names) if n in fresh]
+        # Each new shape takes its namesake's place; the rest go on top.
+        order = [fresh.pop(n, s) for s, n in zip(existing, names)]
+        order += [s for s in added if s.name() in fresh]
+        for shape in outdated:
+            shape.remove()
+        for z_index, shape in enumerate(order):
+            shape.setZIndex(z_index)
+            shape.update()
+        result.update(added=len(added) - len(replaced), replaced=replaced)
+    else:
+        for offset, shape in enumerate(added, start=1):
+            shape.setZIndex(top + offset)
+            shape.update()
     doc.setActiveNode(node)
     doc.setModified(True)
-    _refresh(doc)
-    return {"layer": node.name(), "added": len(added), "shapes": _shape_list(doc, node)}
+    _repaint(doc)
+    result["shapes"] = _shape_list(doc, node)
+    return result
 
 
 @op("edit_text", timeout=120.0, mutates=True)
@@ -1503,6 +1621,7 @@ def op_edit_text(params):
 def op_remove_shapes(params):
     doc = resolve_document(params.get("document"))
     node = _vector_layer(doc, params.get("layer"))
+    _require_editable(doc, node)
     refs = _req(params, "shapes")
     if not isinstance(refs, list) or not refs:
         raise OpError("shapes must be a non-empty list of names or indexes")

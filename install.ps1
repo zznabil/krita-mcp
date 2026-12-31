@@ -29,7 +29,7 @@ $pluginName  = 'krita_mcp'
 # %LOCALAPPDATA%\kritarc. Both are wrong often enough to be worth stating.
 
 if (-not (Test-Path $source)) {
-    throw "Cannot find $source - run this script from inside the krita-mcp folder."
+    throw "Cannot find $source - run this script from inside the repository folder."
 }
 
 # ---- copy the plugin -------------------------------------------------------

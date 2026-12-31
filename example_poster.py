@@ -36,7 +36,8 @@ class Client:
         self.proc = subprocess.Popen(
             [sys.executable, SERVER],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1)
+            # The server logs every call; an unread pipe fills up and stalls it.
+            stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1)
         self._inbox = queue.Queue()
         self._id = 0
         threading.Thread(target=self._reader, daemon=True).start()

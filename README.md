@@ -1,73 +1,101 @@
-![Krita × MCP](docs/banner.png)
+![Krita Raw MCP](docs/banner.png)
 
-# Krita MCP
+<div align="center">
 
-An MCP server that lets an AI agent drive [Krita](https://krita.org): create
-documents, build layer stacks, paint shapes and text, **add and edit vector
-shapes**, run filters, export files — and *look at the canvas it just made*.
+# Krita Raw MCP
 
-> This is a fork of [SanSaSane/krita-mcp](https://github.com/SanSaSane/krita-mcp),
-> tailored for coding agents such as omp, Codex and Claude Code. See
-> [What this fork changes](#what-this-fork-changes).
+**Every Krita utensil, in an AI agent's hand.**
 
-The banner above was painted by Claude through this bridge. So was
-[the example poster](docs/example-poster.png). No hand-editing, no image
-libraries — just tool calls.
+[![release](https://img.shields.io/github/v/release/zznabil/krita-raw-mcp?color=8a3f6e)](https://github.com/zznabil/krita-raw-mcp/releases)
+![Krita](https://img.shields.io/badge/Krita-5.2%2B-3daee9)
+![Python](https://img.shields.io/badge/Python-stdlib%20only-3776ab)
+[![license](https://img.shields.io/badge/license-CC0-2b8a3e)](LICENSE)
 
-<p align="center">
-  <img src="docs/example-poster.png" alt="A sunset landscape painted in Krita through the MCP" width="700">
-</p>
+<img src="docs/demo-paint.gif" width="820" alt="An agent painting a sunset in Krita, step by step">
 
----
+*Paint. Look at the canvas. Fix it.*
 
-## What this fork changes
+</div>
 
-**Krita itself, as raw tools**
+## See it work
 
-- No ready-made recipes. Every action is one Krita utensil; the agent decides
-  how to combine them.
-- `api` calls any Krita scripting method on any Krita object.
-- `run_python` runs any script inside Krita.
+| Fix in place, don't redraw | Editable vectors |
+| :---: | :---: |
+| <img src="docs/demo-patch.gif" width="420" alt="A typo and a wire are replaced by name"> | <img src="docs/demo-vector.gif" width="420" alt="Shapes are aligned, moved, restyled and relabelled"> |
+| **Layers, filters, styles** | **Big drawings, layer by layer** |
+| <img src="docs/demo-filters.gif" width="420" alt="Filters and layer styles applied in turn"> | <img src="docs/demo-network.gif" width="420" alt="A campus network diagram being drawn"> |
 
-**Agent workflow**
+<sub>Recorded from a running Krita. <code>python docs/make_demos.py</code> replays the first four through real MCP calls; the network drawing was scripted shape by shape.</sub>
 
-- `start_krita` starts Krita and waits for the bridge, so an agent needs no
-  manual step.
-- `render` turns an `.svg` or `.kra` into PNG, `.kra` and other formats, with
-  Krita open or closed.
-- `add_svg`, `list_shapes`, `edit_text` and `remove_shapes` keep drawings as
-  editable vector shapes.
-- `add_svg` and `render` make `<use>`, `<symbol>` and inherited fonts survive
-  Krita's SVG importer.
+## One label fix, counted
 
-**Safety**
+Changing one link tag (its box and its text) in the network diagram above
+replaced 2 of its 997 shapes. Rebuilding the layers would reload all 997.
+This counts shapes, not time: the canvas still repaints.
 
-- Saving or exporting over an existing file needs `overwrite: true`.
-- The token file is readable by its owner only (and SYSTEM on Windows). The
-  bridge does not start if it cannot protect the file.
-- `/health` needs the token, like every other route.
-- A request that times out before it starts is cancelled. A sent request is
-  never sent again.
+```mermaid
+xychart-beta
+    title "Shapes rewritten in a 997-shape diagram"
+    x-axis ["rebuild the layers", "add_svg replace"]
+    y-axis "shapes" 0 --> 1000
+    bar [997, 2]
+```
 
-**Fixes**
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Draw
+    Draw --> Look: get_image
+    Look --> Patch: fault found
+    Patch --> Look: replace=true
+    Look --> Done: clean
+    Done --> [*]
+```
 
-- `get_pixel` reads vector and group layers.
-- A failing `run_python` script is reported as an error.
+## How it fits together
 
-**Changed behaviour** to check when moving from upstream: `/health` without a
-token now returns 401, and overwriting needs the flag above.
+```mermaid
+flowchart LR
+    A([AI agent]) -- MCP over stdio --> S[mcp_server.py]
+    S -- "loopback HTTP + token" --> P[Krita plugin]
+    P -- GUI thread --> K[(libkis)]
+    K --> C{{your canvas}}
+    C -. "PNG back to the agent" .-> A
+```
 
-## Why it's useful
+## The toolbox
 
-An agent can't see what it's doing in most creative tools. Here it can:
-`get_image` renders the canvas and hands back a PNG, so the agent draws, looks at
-the result, notices the gradient banded or the reflection looks like a
-staircase, and fixes it. That loop is the whole point.
+```mermaid
+pie showData
+    title 62 actions in 9 tool groups, plus api and run_python
+    "app" : 10
+    "layer" : 10
+    "document" : 9
+    "vector" : 8
+    "paint" : 7
+    "export" : 7
+    "select_transform" : 5
+    "inspect" : 4
+    "animation" : 2
+```
 
-It works on real Krita documents — your layers, your colour profiles, your
-`.kra` files — not a sandbox.
+> [!WARNING]
+> Vector edits cannot be undone. `run_python` runs any code inside Krita.
+> Closing documents can sometimes crash Krita, so save your work.
 
-## Requirements
+## Get started
+
+```mermaid
+flowchart LR
+    1[1 · install the plugin] --> 2[2 · start Krita, self-test] --> 3[3 · connect your agent] --> 4([ask it to paint])
+```
+
+
+<details>
+<summary><b>Requirements and install</b></summary>
+<br>
+
+### Requirements
 
 - **Krita 5.2+** (developed and tested against 5.3.3)
 - **Python 3.8+** on your PATH, for the MCP server
@@ -76,7 +104,7 @@ It works on real Krita documents — your layers, your colour profiles, your
 The MCP server uses **only the Python standard library**. There is nothing to
 `pip install` and no virtualenv to manage.
 
-## Install
+### Install
 
 ### 1. Install the Krita plugin
 
@@ -109,8 +137,8 @@ python mcp_server.py --selftest
 ```
 
 ```
-health: Krita 5.3.5, plugin 3.0.0, 71 operations
-  [ok] krita_instance         5.3.3
+health: Krita 5.3.5, plugin 3.1.0, 71 operations
+  [ok] krita_instance         5.3.5
   [ok] create_document        64x48
   [ok] pixel_channel_order    read back r=255 g=0 b=0 on a little-endian host
   [ok] pixel_roundtrip        read #0080ff
@@ -158,7 +186,11 @@ macOS):
 Restart the client. If Krita is closed, the agent calls `start_krita`; only
 `render` works without it.
 
-## Try it
+</details>
+
+<details>
+<summary><b>Prompts to try</b></summary>
+<br>
 
 > Make a 1200×800 poster in Krita: a sunset over mountains reflected in water,
 > on separate layers. Show me the result when you're done.
@@ -168,7 +200,15 @@ Restart the client. If Krita is closed, the agent calls `start_krita`; only
 
 > What layers are in my open document? Set the top one to multiply at 60%.
 
-## Tools
+</details>
+
+## Under the hood
+
+Open only what you need.
+
+<details>
+<summary><b>All tools and the <code>api</code> tool</b></summary>
+<br>
 
 11 tools: 9 groups holding 62 actions, plus `api` and `run_python`. Call a group
 with the action and that action's arguments:
@@ -279,6 +319,14 @@ there's always an unambiguous way to name a layer.
 unknown layer name creates that vector layer. A `<g>` arrives as one shape, so
 give it an `id` to name it.
 
+To fix part of a drawing, call `add_svg` with `replace: true` and only the
+changed elements. A shape whose name matches an `id` is replaced where it sits,
+new ids go on top, and every other shape is left alone. Hand edits to a replaced
+shape are lost, so read it with `list_shapes` first. Replacements that are
+hidden or have no size are refused; this is a safety net, not a full visibility
+test (an element with `opacity="0"` is accepted). A locked layer refuses
+`add_svg`.
+
 Limits:
 
 - Vector shape changes are not undoable.
@@ -299,7 +347,23 @@ The server tells agents this rule:
 
 The tool enforces the flag. It cannot enforce the question.
 
-## How it works
+</details>
+
+<details>
+<summary><b>Why it is built this way</b></summary>
+<br>
+
+### Why it's useful
+
+An agent can't see what it's doing in most creative tools. Here it can:
+`get_image` renders the canvas and hands back a PNG, so the agent draws, looks at
+the result, notices the gradient banded or the reflection looks like a
+staircase, and fixes it. That loop is the whole point.
+
+It works on real Krita documents — your layers, your colour profiles, your
+`.kra` files — not a sandbox.
+
+### How it works
 
 ```
 MCP client  ──stdio JSON-RPC──▶  mcp_server.py  ──HTTP──▶  Krita plugin  ──▶  libkis
@@ -317,7 +381,54 @@ a queued Qt signal and waited on with a deadline. If Krita's UI is blocked — a
 modal dialog, a long filter — you get a clean `krita_busy` error at the
 deadline instead of a hung tool call. **Requests never hang.**
 
-## Things worth knowing
+</details>
+
+<details>
+<summary><b>What this fork changes</b></summary>
+<br>
+
+**Krita itself, as raw tools**
+
+- No ready-made recipes. Every action is one Krita utensil; the agent decides
+  how to combine them.
+- `api` calls any Krita scripting method on any Krita object.
+- `run_python` runs any script inside Krita.
+
+**Agent workflow**
+
+- `start_krita` starts Krita and waits for the bridge, so an agent needs no
+  manual step.
+- `render` turns an `.svg` or `.kra` into PNG, `.kra` and other formats, with
+  Krita open or closed.
+- `add_svg`, `list_shapes`, `edit_text` and `remove_shapes` keep drawings as
+  editable vector shapes.
+- `add_svg` and `render` make `<use>`, `<symbol>` and inherited fonts survive
+  Krita's SVG importer.
+
+**Safety**
+
+- Saving or exporting over an existing file needs `overwrite: true`.
+- The token file is readable by its owner only (and SYSTEM on Windows). The
+  bridge does not start if it cannot protect the file.
+- `/health` needs the token, like every other route.
+- A request that times out before it starts is cancelled. A sent request is
+  never sent again.
+
+**Fixes**
+
+- `get_pixel` reads vector and group layers.
+- A failing `run_python` script is reported as an error.
+
+**Changed behaviour** to check when moving from upstream: `/health` without a
+token now returns 401, and overwriting needs the flag above.
+
+</details>
+
+<details>
+<summary><b>Things worth knowing and known issues</b></summary>
+<br>
+
+### Things worth knowing
 
 **Drawing bypasses undo.** `draw` writes pixels directly, which Krita's undo
 history doesn't record. Draw onto a layer you can delete. `apply_filter` on a
@@ -333,7 +444,7 @@ is visible rather than silent.
 per-layer `get_image` refuse other colour spaces with a clear message. The
 merged `get_image` works regardless.
 
-## Known issue: closing documents can crash Krita
+### Known issue: closing documents can crash Krita
 
 `close_document` occasionally takes Krita down — roughly one close in five at
 the end of a long editing session. A freshly created or lightly edited document
@@ -350,7 +461,11 @@ saving before closing — that last one is the intuitive fix and it doesn't help
 description tells Claude the same. If Krita does die, nothing hangs: the next
 call returns a clear "could not reach Krita" message.
 
-## Troubleshooting
+</details>
+
+<details>
+<summary><b>Troubleshooting</b></summary>
+<br>
 
 **"Could not reach the Krita MCP bridge"** — Krita isn't running, or the plugin
 isn't enabled. Check *Tools → Scripts → MCP Bridge Status…*. If the menu entries
@@ -369,7 +484,13 @@ starting Krita to log every operation to `krita_mcp_trace.log` in Krita's data
 folder, flushed per line. Krita is a GUI process with no console, so a trace
 entry with no matching completion names the operation that killed it.
 
-## Testing
+</details>
+
+<details>
+<summary><b>Testing and development</b></summary>
+<br>
+
+### Testing
 
 ```bash
 python check.py                    # release gate: all tests in a fresh Krita
@@ -399,7 +520,7 @@ python mcp_server.py --call status
 python mcp_server.py --call draw --params-file commands.json
 ```
 
-## Development
+### Development
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File dev_reload.ps1
@@ -425,6 +546,7 @@ test_mcp.py                end-to-end suite over real JSON-RPC
 stress_close.py            soak test for the close path
 example_poster.py          worked example, and the client the examples share
 example_banner.py          paints this README's banner
+docs/make_demos.py         records the README GIFs
 pykrita/
   krita_mcp.desktop        plugin manifest
   krita_mcp/
@@ -460,12 +582,20 @@ Environment variables, read by both halves:
 | `KRITA_EXE` | Krita program to launch, if not in the usual place |
 | `KRITA_MCP_PORT` / `KRITA_MCP_TOKEN` | Skip discovery and connect directly |
 
-## Platform support
+</details>
+
+<details>
+<summary><b>Platform support</b></summary>
+<br>
 
 This fork was tested on **Windows 11 with Krita 5.3.5**; upstream on Windows 10
 with Krita 5.3.3. The Linux and macOS code paths are implemented — resource
 folders, config locations, the installer — but have not been run there.
 
-## License
+</details>
 
-[CC0 1.0 Universal](LICENSE) — public domain. Do whatever you like with it.
+## License and credit
+
+A fork of [SanSaSane/krita-mcp](https://github.com/SanSaSane/krita-mcp). [CC0 1.0 Universal](LICENSE) — public domain. Do whatever you like with it.
+
+Not affiliated with Krita or any vendor named in the demos.

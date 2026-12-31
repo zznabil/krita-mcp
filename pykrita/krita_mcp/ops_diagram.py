@@ -28,6 +28,7 @@ from .ops import (
     _krita,
     _refresh,
     _req,
+    _require_editable,
     _restore_text_transforms,
     _repaint,
     _shape_list,
@@ -384,14 +385,6 @@ def _show(doc):
     needs event-loop time (the same pump the bridge uses after closing)."""
     doc.setModified(True)
     _repaint(doc)
-
-
-def _require_editable(doc, node):
-    current = node
-    while current is not None and current.parentNode() is not None:
-        if current.locked():
-            raise OpError("Layer {0!r} is locked.".format(current.name()))
-        current = current.parentNode()
 
 
 @op("align_shapes", timeout=120.0, mutates=True)

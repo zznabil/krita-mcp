@@ -277,6 +277,109 @@ check("restore keeps the original file path, disk untouched",
       back)
 call("close_document", document=DOC, discard_changes=True)
 
+# add_svg replace: patch shapes by id without rebuilding the layer
+SVG = ('<svg xmlns="http://www.w3.org/2000/svg" width="400pt" height="300pt" '
+       'viewBox="0 0 400 300">{0}</svg>')
+
+
+def patch(body, **more):
+    return call("add_svg", document=DOC, layer="p", svg=SVG.format(body), **more)
+
+
+def layer_shapes():
+    return call("list_shapes", document=DOC, layer="p")["shapes"]
+
+
+def layout():
+    return [(s["name"], s["bounds"]) for s in layer_shapes()]
+
+
+def box(ident, x, fill="#ff0000"):
+    return '<rect id="%s" x="%d" y="20" width="60" height="40" fill="%s"/>' % (ident, x, fill)
+
+
+call("create_document", width=400, height=300, name="diag-patch", resolution_dpi=72,
+     background="#ffffff")
+DOC = "diag-patch"
+patch(box("a", 20) + box("b", 120) + box("c", 220))
+call("transform_shapes", document=DOC, layer="p", shapes=["c"], dy=100)  # a hand edit
+before = dict(layout())
+done = patch(box("b", 120, "#0000ff"), replace=True)
+after = dict(layout())
+check("replace reports what it replaced",
+      done.get("replaced") == ["b"] and done.get("added") == 0, done)
+check("replace keeps the stacking order", [n for n, _ in layout()] == ["a", "b", "c"], layout())
+check("replace leaves other shapes and hand edits alone",
+      after["a"] == before["a"] and after["c"] == before["c"], (before, after))
+check("replace repaints with the new colour", pixel(150, 40) == "ff0000ff", pixel(150, 40))
+moved = patch(box("b", 320) + box("d", 20), replace=True)
+check("a moved shape leaves no ghost", pixel(150, 40) == "ffffffff", pixel(150, 40))
+check("an unknown id is added on top",
+      moved.get("added") == 1 and [n for n, _ in layout()] == ["a", "b", "c", "d"], layout())
+kept = layout()
+for label, body in (
+        ("a shape without an id", '<rect x="1" y="1" width="5" height="5"/>'),
+        ("a repeated id", box("a", 1) + box("a", 9)),
+        ("an empty group", box("a", 1) + '<g id="empty"/>'),
+        ("an id that draws nothing",
+         box("a", 1) + '<rect id="flat" x="1" y="1" width="0" height="0"/>')):
+    check("replace refuses " + label,
+          refused("add_svg", document=DOC, layer="p", svg=SVG.format(body), replace=True)
+          and layout() == kept, layout())
+check("replace needs a layer",
+      refused("add_svg", document=DOC, svg=SVG.format(box("a", 1)), replace=True))
+patch(box("a", 20))  # a plain add may still repeat a name
+check("replace refuses an ambiguous name",
+      refused("add_svg", document=DOC, layer="p", svg=SVG.format(box("a", 1)), replace=True)
+      and len(layer_shapes()) == 5, layout())
+def layer_names():
+    code = ("d=[d for d in Krita.instance().documents() if d.name()=={0!r}][0]\n"
+            "result=[n.name() for n in d.rootNode().childNodes()]").format(DOC)
+    return call("run_python", code=code)["result"]
+
+
+layers_before = layer_names()
+for body, more in (('<rect id="z" x="1" y="1" width="0" height="0"/>', {"replace": True}),
+                   ("<desc>nothing to draw</desc>", {})):
+    check("a refused add leaves no new layer %s" % sorted(more),
+          refused("add_svg", document=DOC, layer="ghost", svg=SVG.format(body), **more)
+          and layer_names() == layers_before, layer_names())
+
+call("add_svg", document=DOC, layer="fonts", svg=SVG.format(
+    '<text id="named" x="10" y="100" font-family="Courier New">A</text>'
+    '<text id="plain" x="60" y="100">B</text>'
+    '<g id="inherit" font-family="Courier New"><text x="90" y="100">C</text></g>'))
+code = ("d=[d for d in Krita.instance().documents() if d.name()=={0!r}][0]\n"
+        "n=[n for n in d.rootNode().childNodes() if n.name()=='fonts'][0]\n"
+        "result={{s.name(): s.toSvg() for s in n.shapes()}}").format(DOC)
+fonts = call("run_python", code=code)["result"]
+check("a text without a font gets Arial beside one that has a font",
+      "Arial" in fonts["plain"] and "Arial" not in fonts["named"], fonts)
+check("an inherited font is not overridden", "Arial" not in fonts["inherit"], fonts["inherit"])
+
+patch('<defs><rect id="tpl" width="30" height="30" fill="#00ff00"/></defs>'
+      '<use id="used" href="#tpl" x="150" y="200"/>')
+patch('<defs><rect id="tpl" width="30" height="30" fill="#0000ff"/></defs>'
+      '<use id="used" href="#tpl" x="150" y="200"/>', replace=True)
+check("a <use> element can be patched by its id",
+      [s["name"] for s in layer_shapes()].count("used") == 1 and pixel(165, 215) == "ff0000ff",
+      (layout(), pixel(165, 215)))
+
+call("set_layer", document=DOC, layer="p", locked=True)
+kept = layout()
+check("add_svg refuses a locked layer",
+      refused("add_svg", document=DOC, layer="p", svg=SVG.format(box("e", 1)))
+      and refused("add_svg", document=DOC, layer="p", svg=SVG.format(box("b", 1)), replace=True)
+      and layout() == kept, layout())
+check("remove_shapes refuses a locked layer",
+      refused("remove_shapes", document=DOC, layer="p", shapes=["b"]) and layout() == kept, layout())
+call("set_layer", document=DOC, layer="p", locked=False)
+call("add_svg", document=DOC, layer="fonts", svg=SVG.format(
+    '<text id="data" x="120" y="100" data-font="x">D</text>'))
+fonts = call("run_python", code=code)["result"]
+check("a data-font attribute is not taken for a font", "Arial" in fonts["data"], fonts["data"])
+call("close_document", document=DOC, discard_changes=True)
+
 call("close_document", document="diag-test", discard_changes=True)
 shutil.rmtree(WORK, ignore_errors=True)
 print("\n%s" % ("ALL PASSED" if not FAILED else "%d FAILED" % len(FAILED)))
